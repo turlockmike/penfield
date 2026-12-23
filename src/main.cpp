@@ -146,9 +146,10 @@ int main(int argc, char** argv) {
         if (cmd.empty()) continue;
 
         if (cmd == "uci") {
-            std::cout << "id name BrainSurgeryNN 1.0\n";
+            std::cout << "id name BrainSurgeryNN 2.0\n";
             std::cout << "id author Hand-Wired Weights (Zero Backprop)\n";
             std::cout << "option name Hash type spin default 64 min 1 max 1024\n";
+            std::cout << "option name Threads type spin default 1 min 1 max 16\n";
             std::cout << "uciok" << std::endl;
         } else if (cmd == "isready") {
             std::cout << "readyok" << std::endl;
@@ -161,6 +162,9 @@ int main(int argc, char** argv) {
             if (name == "Hash" && !val.empty()) {
                 int mb = std::clamp(std::stoi(val), 1, 1024);
                 searcher.tt.resize(static_cast<size_t>(mb));
+            } else if (name == "Threads" && !val.empty()) {
+                int nt = std::clamp(std::stoi(val), 1, 16);
+                searcher.set_threads(nt);
             }
         } else if (cmd == "ucinewgame") {
             searcher.tt.clear();

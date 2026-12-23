@@ -1,7 +1,7 @@
 #pragma once
 // ============================================================================
-// Fast C++20 Bitboard Chess Board, Attack Tables, MoveGen, Zobrist, and
-// Incremental Neural-Network Feature Binding
+// Fast C++20 Bitboard Chess Board with Hardware BMI2 PEXT Sliding Attacks,
+// Pseudo-Legal TT Validation, Insufficient Material, and Lazy NN Binding
 // ============================================================================
 
 #include "nn.hpp"
@@ -11,6 +11,10 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+#if defined(__BMI2__)
+#include <immintrin.h>
+#endif
 
 namespace chess {
 
@@ -46,13 +50,9 @@ constexpr U64 FILE_A = 0x0101010101010101ULL;
 constexpr U64 FILE_H = 0x8080808080808080ULL;
 constexpr U64 NOT_FILE_A = ~FILE_A;
 constexpr U64 NOT_FILE_H = ~FILE_H;
+constexpr U64 LIGHT_SQUARES = 0x55AA55AA55AA55AAULL;
+constexpr U64 DARK_SQUARES  = ~LIGHT_SQUARES;
 
-// Move encoding (uint32_t):
-// bits 0..5: from
-// bits 6..11: to
-// bits 12..15: flags (0=quiet, 1=double_push, 2=k_castle, 3=q_castle,
-//                     4=capture, 5=ep_capture,
-//                     8..11=promo (N,B,R,Q), 12..15=promo_capture (N,B,R,Q))
 using Move = uint32_t;
 constexpr Move MOVE_NONE = 0;
 
@@ -101,23 +101,51 @@ inline std::string move_to_uci(Move m) {
 }
 
 // ============================================================================
-// Precomputed Attack Tables & Zobrist Keys
+// Precomputed Attack Tables (Hardware BMI2 PEXT Sliding Attacks) & Zobrist
 // ============================================================================
 struct Tables {
     U64 knight_atk[64]{};
     U64 king_atk[64]{};
     U64 pawn_atk[2][64]{};
-    U64 ray_atk[8][64]{}; // N, NE, E, SE, S, SW, W, NW
+    U64 ray_atk[8][64]{};
+
+#if defined(__BMI2__)
+    U64 rook_mask[64]{};
+    U64 bishop_mask[64]{};
+    uint32_t rook_offset[64]{};
+    uint32_t bishop_offset[64]{};
+    std::vector<U64> rook_table;
+    std::vector<U64> bishop_table;
+#endif
 
     U64 zobrist_piece[2][6][64]{};
     U64 zobrist_castle[16]{};
-    U64 zobrist_ep[9]{}; // 0..7 file, 8=none
+    U64 zobrist_ep[9]{};
     U64 zobrist_side = 0;
 
     int castling_mask[64]{};
 
+    static U64 slow_rook_attacks(int sq, U64 occ) {
+        U64 atk = 0;
+        int r = sq >> 3, f = sq & 7;
+        for (int nr = r + 1; nr < 8; ++nr) { U64 b = 1ULL << (nr * 8 + f); atk |= b; if (occ & b) break; }
+        for (int nr = r - 1; nr >= 0; --nr){ U64 b = 1ULL << (nr * 8 + f); atk |= b; if (occ & b) break; }
+        for (int nf = f + 1; nf < 8; ++nf) { U64 b = 1ULL << (r * 8 + nf); atk |= b; if (occ & b) break; }
+        for (int nf = f - 1; nf >= 0; --nf){ U64 b = 1ULL << (r * 8 + nf); atk |= b; if (occ & b) break; }
+        return atk;
+    }
+
+    static U64 slow_bishop_attacks(int sq, U64 occ) {
+        U64 atk = 0;
+        int r = sq >> 3, f = sq & 7;
+        for (int nr = r + 1, nf = f + 1; nr < 8 && nf < 8; ++nr, ++nf) { U64 b = 1ULL << (nr * 8 + nf); atk |= b; if (occ & b) break; }
+        for (int nr = r + 1, nf = f - 1; nr < 8 && nf >= 0; ++nr, --nf){ U64 b = 1ULL << (nr * 8 + nf); atk |= b; if (occ & b) break; }
+        for (int nr = r - 1, nf = f + 1; nr >= 0 && nf < 8; --nr, ++nf){ U64 b = 1ULL << (nr * 8 + nf); atk |= b; if (occ & b) break; }
+        for (int nr = r - 1, nf = f - 1; nr >= 0 && nf >= 0; --nr, --nf){U64 b = 1ULL << (nr * 8 + nf); atk |= b; if (occ & b) break; }
+        return atk;
+    }
+
     Tables() {
-        // SplitMix64 deterministic PRNG for Zobrist
         U64 seed = 0x9E3779B97F4A7C15ULL;
         auto next_u64 = [&]() {
             U64 z = (seed += 0x9E3779B97F4A7C15ULL);
@@ -135,12 +163,12 @@ struct Tables {
         zobrist_side = next_u64();
 
         for (int sq = 0; sq < 64; ++sq) castling_mask[sq] = 15;
-        castling_mask[0]  &= ~WQ_CR; // a1
-        castling_mask[4]  &= ~(WK_CR | WQ_CR); // e1
-        castling_mask[7]  &= ~WK_CR; // h1
-        castling_mask[56] &= ~BQ_CR; // a8
-        castling_mask[60] &= ~(BK_CR | BQ_CR); // e8
-        castling_mask[63] &= ~BK_CR; // h8
+        castling_mask[0]  &= ~WQ_CR;
+        castling_mask[4]  &= ~(WK_CR | WQ_CR);
+        castling_mask[7]  &= ~WK_CR;
+        castling_mask[56] &= ~BQ_CR;
+        castling_mask[60] &= ~(BK_CR | BQ_CR);
+        castling_mask[63] &= ~BK_CR;
 
         static constexpr int k_dr[8] = {1, 1, 0, -1, -1, -1, 0, 1};
         static constexpr int k_df[8] = {0, 1, 1, 1, 0, -1, -1, -1};
@@ -180,37 +208,82 @@ struct Tables {
             pawn_atk[WHITE][sq] = wpa;
             pawn_atk[BLACK][sq] = bpa;
         }
+
+#if defined(__BMI2__)
+        // Build exact PEXT lookup tables (102400 rook entries + 5248 bishop entries = ~860 KB total!)
+        uint32_t r_off = 0, b_off = 0;
+        for (int sq = 0; sq < 64; ++sq) {
+            int r = sq >> 3, f = sq & 7;
+            U64 rmask = 0;
+            for (int nr = r + 1; nr < 7; ++nr) rmask |= (1ULL << (nr * 8 + f));
+            for (int nr = r - 1; nr > 0; --nr) rmask |= (1ULL << (nr * 8 + f));
+            for (int nf = f + 1; nf < 7; ++nf) rmask |= (1ULL << (r * 8 + nf));
+            for (int nf = f - 1; nf > 0; --nf) rmask |= (1ULL << (r * 8 + nf));
+            rook_mask[sq] = rmask;
+            rook_offset[sq] = r_off;
+            r_off += (1U << std::popcount(rmask));
+
+            U64 bmask = 0;
+            for (int nr = r + 1, nf = f + 1; nr < 7 && nf < 7; ++nr, ++nf) bmask |= (1ULL << (nr * 8 + nf));
+            for (int nr = r + 1, nf = f - 1; nr < 7 && nf > 0; ++nr, --nf) bmask |= (1ULL << (nr * 8 + nf));
+            for (int nr = r - 1, nf = f + 1; nr > 0 && nf < 7; --nr, ++nf) bmask |= (1ULL << (nr * 8 + nf));
+            for (int nr = r - 1, nf = f - 1; nr > 0 && nf > 0; --nr, --nf) bmask |= (1ULL << (nr * 8 + nf));
+            bishop_mask[sq] = bmask;
+            bishop_offset[sq] = b_off;
+            b_off += (1U << std::popcount(bmask));
+        }
+
+        rook_table.resize(r_off);
+        bishop_table.resize(b_off);
+
+        for (int sq = 0; sq < 64; ++sq) {
+            U64 m = rook_mask[sq];
+            U64 sub = 0;
+            do {
+                rook_table[rook_offset[sq] + _pext_u64(sub, m)] = slow_rook_attacks(sq, sub);
+                sub = (sub - m) & m;
+            } while (sub);
+
+            m = bishop_mask[sq];
+            sub = 0;
+            do {
+                bishop_table[bishop_offset[sq] + _pext_u64(sub, m)] = slow_bishop_attacks(sq, sub);
+                sub = (sub - m) & m;
+            } while (sub);
+        }
+#endif
     }
 
     inline U64 ray_positive(int dir, int sq, U64 occ) const {
         U64 atk = ray_atk[dir][sq];
         U64 blk = atk & occ;
-        if (blk) {
-            int first = std::countr_zero(blk);
-            atk ^= ray_atk[dir][first];
-        }
+        if (blk) atk ^= ray_atk[dir][std::countr_zero(blk)];
         return atk;
     }
 
     inline U64 ray_negative(int dir, int sq, U64 occ) const {
         U64 atk = ray_atk[dir][sq];
         U64 blk = atk & occ;
-        if (blk) {
-            int first = 63 - std::countl_zero(blk);
-            atk ^= ray_atk[dir][first];
-        }
+        if (blk) atk ^= ray_atk[dir][63 - std::countl_zero(blk)];
         return atk;
     }
 
-    // Directions: 0=N(+8), 1=NE(+9), 2=E(+1), 3=SE(-7), 4=S(-8), 5=SW(-9), 6=W(-1), 7=NW(+7)
     inline U64 rook_attacks(int sq, U64 occ) const {
+#if defined(__BMI2__)
+        return rook_table[rook_offset[sq] + _pext_u64(occ, rook_mask[sq])];
+#else
         return ray_positive(0, sq, occ) | ray_positive(2, sq, occ)
              | ray_negative(4, sq, occ) | ray_negative(6, sq, occ);
+#endif
     }
 
     inline U64 bishop_attacks(int sq, U64 occ) const {
+#if defined(__BMI2__)
+        return bishop_table[bishop_offset[sq] + _pext_u64(occ, bishop_mask[sq])];
+#else
         return ray_positive(1, sq, occ) | ray_positive(7, sq, occ)
              | ray_negative(3, sq, occ) | ray_negative(5, sq, occ);
+#endif
     }
 
     inline U64 queen_attacks(int sq, U64 occ) const {
@@ -242,7 +315,7 @@ public:
     U64 bb[2][6]{};
     U64 occ[2]{};
     U64 all_occ = 0;
-    uint8_t piece_on[64]{}; // encoded as (color<<3)|pt, or 0xFF if empty
+    uint8_t piece_on[64]{};
 
     int side = WHITE;
     int castling = 0;
@@ -252,7 +325,7 @@ public:
     U64 hash = 0;
 
     std::vector<UndoState> history;
-    std::vector<U64> rep_stack; // position hashes for repetition detection
+    std::vector<U64> rep_stack;
 
     bsnn::Evaluator* nn = nullptr;
 
@@ -281,7 +354,7 @@ public:
     inline int color_at(int sq) const { return piece_on[sq] >> 3; }
     inline int pt_at(int sq) const { return piece_on[sq] & 7; }
 
-    void put_piece(int c, int pt, int sq) {
+    inline void put_piece(int c, int pt, int sq) {
         U64 b = 1ULL << sq;
         bb[c][pt] |= b;
         occ[c] |= b;
@@ -290,7 +363,7 @@ public:
         hash ^= T().zobrist_piece[c][pt][sq];
     }
 
-    void remove_piece(int c, int pt, int sq) {
+    inline void remove_piece(int c, int pt, int sq) {
         U64 b = 1ULL << sq;
         bb[c][pt] ^= b;
         occ[c] ^= b;
@@ -405,6 +478,22 @@ public:
         return (bb[c][KNIGHT] | bb[c][BISHOP] | bb[c][ROOK] | bb[c][QUEEN]) != 0;
     }
 
+    inline bool is_insufficient_material() const {
+        if (bb[WHITE][PAWN] | bb[BLACK][PAWN] | bb[WHITE][ROOK] | bb[BLACK][ROOK]
+            | bb[WHITE][QUEEN] | bb[BLACK][QUEEN]) return false;
+        int total = popcount(all_occ);
+        if (total <= 3) return true; // K vs K, K+N vs K, K+B vs K
+        if (total == 4) {
+            U64 wb = bb[WHITE][BISHOP], bb_ = bb[BLACK][BISHOP];
+            if (wb && bb_) {
+                bool w_light = (wb & LIGHT_SQUARES) != 0;
+                bool b_light = (bb_ & LIGHT_SQUARES) != 0;
+                return w_light == b_light; // Same-color bishops KB vs KB
+            }
+        }
+        return false;
+    }
+
     inline bool is_repetition() const {
         int n = static_cast<int>(rep_stack.size());
         int limit = std::max(0, n - 1 - halfmove);
@@ -414,7 +503,82 @@ public:
         return false;
     }
 
-    // Make move (returns false and undoes if own king is left in check)
+    // Fast validation for TT moves before generating full move list!
+    bool is_pseudo_legal(Move m) const {
+        if (m == MOVE_NONE) return false;
+        const int us = side;
+        const int them = us ^ 1;
+        const int from = move_from(m);
+        const int to = move_to(m);
+        const uint32_t flag = move_flag(m);
+
+        if (is_empty(from) || color_at(from) != us) return false;
+        const int pt = pt_at(from);
+        if (!is_empty(to) && color_at(to) == us) return false;
+
+        if (flag == MF_KCASTLE) {
+            if (pt != KING) return false;
+            if (us == WHITE) {
+                return from == 4 && to == 6 && (castling & WK_CR)
+                    && !(all_occ & ((1ULL << 5) | (1ULL << 6)))
+                    && !is_square_attacked(4, BLACK) && !is_square_attacked(5, BLACK) && !is_square_attacked(6, BLACK);
+            } else {
+                return from == 60 && to == 62 && (castling & BK_CR)
+                    && !(all_occ & ((1ULL << 61) | (1ULL << 62)))
+                    && !is_square_attacked(60, WHITE) && !is_square_attacked(61, WHITE) && !is_square_attacked(62, WHITE);
+            }
+        }
+        if (flag == MF_QCASTLE) {
+            if (pt != KING) return false;
+            if (us == WHITE) {
+                return from == 4 && to == 2 && (castling & WQ_CR)
+                    && !(all_occ & ((1ULL << 1) | (1ULL << 2) | (1ULL << 3)))
+                    && !is_square_attacked(4, BLACK) && !is_square_attacked(3, BLACK) && !is_square_attacked(2, BLACK);
+            } else {
+                return from == 60 && to == 58 && (castling & BQ_CR)
+                    && !(all_occ & ((1ULL << 57) | (1ULL << 58) | (1ULL << 59)))
+                    && !is_square_attacked(60, WHITE) && !is_square_attacked(59, WHITE) && !is_square_attacked(58, WHITE);
+            }
+        }
+        if (flag == MF_EP) {
+            return pt == PAWN && to == ep_sq && is_empty(to)
+                && ((T().pawn_atk[them][to] & (1ULL << from)) != 0);
+        }
+
+        const bool cap = (flag & 4) != 0;
+        if (cap != (!is_empty(to))) return false;
+        if (cap && pt_at(to) == KING) return false;
+
+        if (pt == PAWN) {
+            int r_to = to >> 3;
+            bool promo_rank = (us == WHITE) ? (r_to == 7) : (r_to == 0);
+            if (promo_rank != ((flag & 8) != 0)) return false;
+            if (cap) {
+                return (T().pawn_atk[us][from] & (1ULL << to)) != 0;
+            }
+            int dir = (us == WHITE) ? 8 : -8;
+            if (flag == MF_DOUBLE) {
+                int start_r = (us == WHITE) ? 1 : 6;
+                return (from >> 3) == start_r && to == from + 2 * dir && is_empty(from + dir);
+            }
+            return to == from + dir;
+        }
+
+        if (flag & 8) return false;
+        if (flag == MF_DOUBLE) return false;
+
+        U64 to_b = 1ULL << to;
+        const auto& tb = T();
+        switch (pt) {
+            case KNIGHT: return (tb.knight_atk[from] & to_b) != 0;
+            case BISHOP: return (tb.bishop_attacks(from, all_occ) & to_b) != 0;
+            case ROOK:   return (tb.rook_attacks(from, all_occ) & to_b) != 0;
+            case QUEEN:  return (tb.queen_attacks(from, all_occ) & to_b) != 0;
+            case KING:   return (tb.king_atk[from] & to_b) != 0;
+            default: return false;
+        }
+    }
+
     bool make_move(Move m) {
         UndoState u;
         u.castling = castling;
@@ -432,14 +596,12 @@ public:
         const bool use_nn = (nn != nullptr && nn->net != nullptr);
         if (use_nn) nn->push();
 
-        // Remove old ep and castling from hash
         hash ^= T().zobrist_ep[(ep_sq >= 0) ? (ep_sq & 7) : 8];
         hash ^= T().zobrist_castle[castling];
 
         ep_sq = -1;
         ++halfmove;
 
-        // Handle captures
         if (flag == MF_EP) {
             int cap_sq = (us == WHITE) ? (to - 8) : (to + 8);
             u.captured_pt = PAWN;
@@ -454,7 +616,6 @@ public:
             halfmove = 0;
         }
 
-        // Move piece
         remove_piece(us, pt, from);
         if (use_nn) nn->sub_feature(feat_idx(us, pt, from));
 
@@ -469,13 +630,10 @@ public:
         }
 
         if (pt == PAWN) halfmove = 0;
-
-        // Double pawn push -> set EP square
         if (flag == MF_DOUBLE) {
             ep_sq = (us == WHITE) ? (from + 8) : (from - 8);
         }
 
-        // Castling rook move
         if (flag == MF_KCASTLE) {
             int r_from = (us == WHITE) ? 7 : 63;
             int r_to   = (us == WHITE) ? 5 : 61;
@@ -496,7 +654,6 @@ public:
             }
         }
 
-        // Update castling rights & NN castling features
         int new_castling = castling & T().castling_mask[from] & T().castling_mask[to];
         if (new_castling != castling) {
             int lost = castling ^ new_castling;
@@ -509,7 +666,6 @@ public:
             castling = new_castling;
         }
 
-        // Flip side to move & NN STM feature
         side = them;
         if (use_nn) {
             if (side == WHITE) nn->add_feature(FEAT_STM);
@@ -544,7 +700,6 @@ public:
         const int to = move_to(m);
         const uint32_t flag = move_flag(m);
 
-        // Undo castling rook
         if (flag == MF_KCASTLE) {
             int r_from = (us == WHITE) ? 7 : 63;
             int r_to   = (us == WHITE) ? 5 : 61;
@@ -557,7 +712,6 @@ public:
             put_piece(us, ROOK, r_from);
         }
 
-        // Move piece back
         if (flag & 8) {
             int promo_pt = KNIGHT + (flag & 3);
             remove_piece(us, promo_pt, to);
@@ -568,7 +722,6 @@ public:
             put_piece(us, pt, from);
         }
 
-        // Restore captured piece
         if (flag == MF_EP) {
             int cap_sq = (us == WHITE) ? (to - 8) : (to + 8);
             put_piece(them, PAWN, cap_sq);
@@ -617,7 +770,6 @@ public:
         hash = u.hash;
     }
 
-    // Generate pseudo-legal moves (captures_only = true for quiescence search)
     void generate_moves(MoveList& ml, bool captures_only = false) const {
         ml.count = 0;
         const int us = side;
@@ -627,13 +779,11 @@ public:
         const U64 empty = ~all_occ;
         const auto& tb = T();
 
-        // 1. Pawns
         U64 pawns = bb[us][PAWN];
         if (us == WHITE) {
             constexpr U64 RANK_7 = 0x00FF000000000000ULL;
             constexpr U64 RANK_3 = 0x0000000000FF0000ULL;
 
-            // Captures
             U64 cap_l = ((pawns & NOT_FILE_A) << 7) & their_occ;
             U64 cap_r = ((pawns & NOT_FILE_H) << 9) & their_occ;
             while (cap_l) {
@@ -660,16 +810,10 @@ public:
                     ml.push(make_move_enc(from, to, MF_CAPTURE));
                 }
             }
-
-            // En passant
             if (ep_sq >= 0) {
                 U64 ep_from = tb.pawn_atk[BLACK][ep_sq] & pawns;
-                while (ep_from) {
-                    ml.push(make_move_enc(pop_lsb(ep_from), ep_sq, MF_EP));
-                }
+                while (ep_from) ml.push(make_move_enc(pop_lsb(ep_from), ep_sq, MF_EP));
             }
-
-            // Promotions (push) - include queen promos even in captures_only!
             U64 promo_push = ((pawns & RANK_7) << 8) & empty;
             while (promo_push) {
                 int to = pop_lsb(promo_push);
@@ -681,18 +825,11 @@ public:
                     ml.push(make_move_enc(from, to, MF_PROMO_N));
                 }
             }
-
             if (!captures_only) {
                 U64 single = ((pawns & ~RANK_7) << 8) & empty;
                 U64 dbl = ((single & RANK_3) << 8) & empty;
-                while (single) {
-                    int to = pop_lsb(single);
-                    ml.push(make_move_enc(to - 8, to, MF_QUIET));
-                }
-                while (dbl) {
-                    int to = pop_lsb(dbl);
-                    ml.push(make_move_enc(to - 16, to, MF_DOUBLE));
-                }
+                while (single) { int to = pop_lsb(single); ml.push(make_move_enc(to - 8, to, MF_QUIET)); }
+                while (dbl)    { int to = pop_lsb(dbl);    ml.push(make_move_enc(to - 16, to, MF_DOUBLE)); }
             }
         } else {
             constexpr U64 RANK_2 = 0x000000000000FF00ULL;
@@ -724,14 +861,10 @@ public:
                     ml.push(make_move_enc(from, to, MF_CAPTURE));
                 }
             }
-
             if (ep_sq >= 0) {
                 U64 ep_from = tb.pawn_atk[WHITE][ep_sq] & pawns;
-                while (ep_from) {
-                    ml.push(make_move_enc(pop_lsb(ep_from), ep_sq, MF_EP));
-                }
+                while (ep_from) ml.push(make_move_enc(pop_lsb(ep_from), ep_sq, MF_EP));
             }
-
             U64 promo_push = ((pawns & RANK_2) >> 8) & empty;
             while (promo_push) {
                 int to = pop_lsb(promo_push);
@@ -743,24 +876,16 @@ public:
                     ml.push(make_move_enc(from, to, MF_PROMO_N));
                 }
             }
-
             if (!captures_only) {
                 U64 single = ((pawns & ~RANK_2) >> 8) & empty;
                 U64 dbl = ((single & RANK_6) >> 8) & empty;
-                while (single) {
-                    int to = pop_lsb(single);
-                    ml.push(make_move_enc(to + 8, to, MF_QUIET));
-                }
-                while (dbl) {
-                    int to = pop_lsb(dbl);
-                    ml.push(make_move_enc(to + 16, to, MF_DOUBLE));
-                }
+                while (single) { int to = pop_lsb(single); ml.push(make_move_enc(to + 8, to, MF_QUIET)); }
+                while (dbl)    { int to = pop_lsb(dbl);    ml.push(make_move_enc(to + 16, to, MF_DOUBLE)); }
             }
         }
 
         const U64 target_mask = captures_only ? their_occ : ~our_occ;
 
-        // 2. Knights
         U64 knights = bb[us][KNIGHT];
         while (knights) {
             int from = pop_lsb(knights);
@@ -771,7 +896,6 @@ public:
             }
         }
 
-        // 3. Bishops
         U64 bishops = bb[us][BISHOP];
         while (bishops) {
             int from = pop_lsb(bishops);
@@ -782,7 +906,6 @@ public:
             }
         }
 
-        // 4. Rooks
         U64 rooks = bb[us][ROOK];
         while (rooks) {
             int from = pop_lsb(rooks);
@@ -793,7 +916,6 @@ public:
             }
         }
 
-        // 5. Queens
         U64 queens = bb[us][QUEEN];
         while (queens) {
             int from = pop_lsb(queens);
@@ -804,7 +926,6 @@ public:
             }
         }
 
-        // 6. King
         int ksq = lsb(bb[us][KING]);
         U64 katk = tb.king_atk[ksq] & target_mask;
         while (katk) {
@@ -812,29 +933,24 @@ public:
             ml.push(make_move_enc(ksq, to, ((1ULL << to) & their_occ) ? MF_CAPTURE : MF_QUIET));
         }
 
-        // 7. Castling
         if (!captures_only) {
             if (us == WHITE) {
                 if ((castling & WK_CR) && !(all_occ & ((1ULL << 5) | (1ULL << 6)))) {
-                    if (!is_square_attacked(4, BLACK) && !is_square_attacked(5, BLACK) && !is_square_attacked(6, BLACK)) {
+                    if (!is_square_attacked(4, BLACK) && !is_square_attacked(5, BLACK) && !is_square_attacked(6, BLACK))
                         ml.push(make_move_enc(4, 6, MF_KCASTLE));
-                    }
                 }
                 if ((castling & WQ_CR) && !(all_occ & ((1ULL << 1) | (1ULL << 2) | (1ULL << 3)))) {
-                    if (!is_square_attacked(4, BLACK) && !is_square_attacked(3, BLACK) && !is_square_attacked(2, BLACK)) {
+                    if (!is_square_attacked(4, BLACK) && !is_square_attacked(3, BLACK) && !is_square_attacked(2, BLACK))
                         ml.push(make_move_enc(4, 2, MF_QCASTLE));
-                    }
                 }
             } else {
                 if ((castling & BK_CR) && !(all_occ & ((1ULL << 61) | (1ULL << 62)))) {
-                    if (!is_square_attacked(60, WHITE) && !is_square_attacked(61, WHITE) && !is_square_attacked(62, WHITE)) {
+                    if (!is_square_attacked(60, WHITE) && !is_square_attacked(61, WHITE) && !is_square_attacked(62, WHITE))
                         ml.push(make_move_enc(60, 62, MF_KCASTLE));
-                    }
                 }
                 if ((castling & BQ_CR) && !(all_occ & ((1ULL << 57) | (1ULL << 58) | (1ULL << 59)))) {
-                    if (!is_square_attacked(60, WHITE) && !is_square_attacked(59, WHITE) && !is_square_attacked(58, WHITE)) {
+                    if (!is_square_attacked(60, WHITE) && !is_square_attacked(59, WHITE) && !is_square_attacked(58, WHITE))
                         ml.push(make_move_enc(60, 58, MF_QCASTLE));
-                    }
                 }
             }
         }
@@ -855,7 +971,6 @@ public:
         return MOVE_NONE;
     }
 
-    // Pure NN evaluation returned from Side-to-Move POV (in centipawns)
     inline int evaluate_stm() const {
         float white_cp = nn->forward();
         int cp = static_cast<int>(std::lround(white_cp));

@@ -474,6 +474,39 @@ public:
         return is_square_attacked(lsb(bb[c][KING]), c ^ 1);
     }
 
+    // Fast direct check detector (catches direct + most discovered checks before pruning!)
+    inline bool gives_check_fast(Move m) const {
+        const int us = side;
+        const int them = us ^ 1;
+        const int ksq = lsb(bb[them][KING]);
+        const int from = move_from(m);
+        const int to = move_to(m);
+        const uint32_t flag = move_flag(m);
+        int pt = (flag & 8) ? move_promo_pt(m) : pt_at(from);
+        const auto& tb = T();
+
+        U64 occ_after = (all_occ ^ (1ULL << from)) | (1ULL << to);
+        U64 to_b = 1ULL << to;
+
+        if (pt == PAWN) {
+            if (tb.pawn_atk[them][ksq] & to_b) return true;
+        } else if (pt == KNIGHT) {
+            if (tb.knight_atk[ksq] & to_b) return true;
+        } else if (pt == BISHOP) {
+            if (tb.bishop_attacks(ksq, occ_after) & to_b) return true;
+        } else if (pt == ROOK) {
+            if (tb.rook_attacks(ksq, occ_after) & to_b) return true;
+        } else if (pt == QUEEN) {
+            if (tb.queen_attacks(ksq, occ_after) & to_b) return true;
+        }
+        // Check discovered check from sliding pieces!
+        U64 rq = (bb[us][ROOK] | bb[us][QUEEN]) & ~(1ULL << from);
+        if (rq && (tb.rook_attacks(ksq, occ_after) & rq)) return true;
+        U64 bq = (bb[us][BISHOP] | bb[us][QUEEN]) & ~(1ULL << from);
+        if (bq && (tb.bishop_attacks(ksq, occ_after) & bq)) return true;
+        return false;
+    }
+
     inline bool has_non_pawn_material(int c) const {
         return (bb[c][KNIGHT] | bb[c][BISHOP] | bb[c][ROOK] | bb[c][QUEEN]) != 0;
     }
@@ -952,6 +985,99 @@ public:
                     if (!is_square_attacked(60, WHITE) && !is_square_attacked(59, WHITE) && !is_square_attacked(58, WHITE))
                         ml.push(make_move_enc(60, 58, MF_QCASTLE));
                 }
+            }
+        }
+    }
+
+    // Generate ONLY quiet moves (plus underpromotions not generated in captures_only)
+    void generate_quiets(MoveList& ml) const {
+        ml.count = 0;
+        const int us = side;
+        const U64 empty = ~all_occ;
+        const auto& tb = T();
+
+        U64 pawns = bb[us][PAWN];
+        if (us == WHITE) {
+            constexpr U64 RANK_7 = 0x00FF000000000000ULL;
+            constexpr U64 RANK_3 = 0x0000000000FF0000ULL;
+            U64 single = ((pawns & ~RANK_7) << 8) & empty;
+            U64 dbl = ((single & RANK_3) << 8) & empty;
+            while (single) { int to = pop_lsb(single); ml.push(make_move_enc(to - 8, to, MF_QUIET)); }
+            while (dbl)    { int to = pop_lsb(dbl);    ml.push(make_move_enc(to - 16, to, MF_DOUBLE)); }
+            U64 promo_push = ((pawns & RANK_7) << 8) & empty;
+            while (promo_push) {
+                int to = pop_lsb(promo_push);
+                int from = to - 8;
+                ml.push(make_move_enc(from, to, MF_PROMO_R));
+                ml.push(make_move_enc(from, to, MF_PROMO_B));
+                ml.push(make_move_enc(from, to, MF_PROMO_N));
+            }
+        } else {
+            constexpr U64 RANK_2 = 0x000000000000FF00ULL;
+            constexpr U64 RANK_6 = 0x0000FF0000000000ULL;
+            U64 single = ((pawns & ~RANK_2) >> 8) & empty;
+            U64 dbl = ((single & RANK_6) >> 8) & empty;
+            while (single) { int to = pop_lsb(single); ml.push(make_move_enc(to + 8, to, MF_QUIET)); }
+            while (dbl)    { int to = pop_lsb(dbl);    ml.push(make_move_enc(to + 16, to, MF_DOUBLE)); }
+            U64 promo_push = ((pawns & RANK_2) >> 8) & empty;
+            while (promo_push) {
+                int to = pop_lsb(promo_push);
+                int from = to + 8;
+                ml.push(make_move_enc(from, to, MF_PROMO_R));
+                ml.push(make_move_enc(from, to, MF_PROMO_B));
+                ml.push(make_move_enc(from, to, MF_PROMO_N));
+            }
+        }
+
+        U64 knights = bb[us][KNIGHT];
+        while (knights) {
+            int from = pop_lsb(knights);
+            U64 atk = tb.knight_atk[from] & empty;
+            while (atk) ml.push(make_move_enc(from, pop_lsb(atk), MF_QUIET));
+        }
+
+        U64 bishops = bb[us][BISHOP];
+        while (bishops) {
+            int from = pop_lsb(bishops);
+            U64 atk = tb.bishop_attacks(from, all_occ) & empty;
+            while (atk) ml.push(make_move_enc(from, pop_lsb(atk), MF_QUIET));
+        }
+
+        U64 rooks = bb[us][ROOK];
+        while (rooks) {
+            int from = pop_lsb(rooks);
+            U64 atk = tb.rook_attacks(from, all_occ) & empty;
+            while (atk) ml.push(make_move_enc(from, pop_lsb(atk), MF_QUIET));
+        }
+
+        U64 queens = bb[us][QUEEN];
+        while (queens) {
+            int from = pop_lsb(queens);
+            U64 atk = tb.queen_attacks(from, all_occ) & empty;
+            while (atk) ml.push(make_move_enc(from, pop_lsb(atk), MF_QUIET));
+        }
+
+        int ksq = lsb(bb[us][KING]);
+        U64 katk = tb.king_atk[ksq] & empty;
+        while (katk) ml.push(make_move_enc(ksq, pop_lsb(katk), MF_QUIET));
+
+        if (us == WHITE) {
+            if ((castling & WK_CR) && !(all_occ & ((1ULL << 5) | (1ULL << 6)))) {
+                if (!is_square_attacked(4, BLACK) && !is_square_attacked(5, BLACK) && !is_square_attacked(6, BLACK))
+                    ml.push(make_move_enc(4, 6, MF_KCASTLE));
+            }
+            if ((castling & WQ_CR) && !(all_occ & ((1ULL << 1) | (1ULL << 2) | (1ULL << 3)))) {
+                if (!is_square_attacked(4, BLACK) && !is_square_attacked(3, BLACK) && !is_square_attacked(2, BLACK))
+                    ml.push(make_move_enc(4, 2, MF_QCASTLE));
+            }
+        } else {
+            if ((castling & BK_CR) && !(all_occ & ((1ULL << 61) | (1ULL << 62)))) {
+                if (!is_square_attacked(60, WHITE) && !is_square_attacked(61, WHITE) && !is_square_attacked(62, WHITE))
+                    ml.push(make_move_enc(60, 62, MF_KCASTLE));
+            }
+            if ((castling & BQ_CR) && !(all_occ & ((1ULL << 57) | (1ULL << 58) | (1ULL << 59)))) {
+                if (!is_square_attacked(60, WHITE) && !is_square_attacked(59, WHITE) && !is_square_attacked(58, WHITE))
+                    ml.push(make_move_enc(60, 58, MF_QCASTLE));
             }
         }
     }

@@ -66,11 +66,11 @@ OPENING_FENS = [
 
 
 def _run_pair(task):
-    pair_idx, fen, engine_path, sf_path, sf_elo, tc_sec, inc_sec, threads, sf_threads = task
+    pair_idx, fen, engine_path, sf_path, sf_elo, tc_sec, inc_sec, threads, sf_threads, hash_mb = task
     brain = chess.engine.SimpleEngine.popen_uci(engine_path)
     sf = chess.engine.SimpleEngine.popen_uci(sf_path)
 
-    brain_opts = {"Hash": 64}
+    brain_opts = {"Hash": hash_mb}
     if "Threads" in brain.options:
         brain_opts["Threads"] = threads
     brain.configure(brain_opts)
@@ -147,6 +147,7 @@ def main():
     ap.add_argument("--workers", type=int, default=6, help="Parallel game workers")
     ap.add_argument("--threads", type=int, default=1, help="Threads for BrainSurgeryNN")
     ap.add_argument("--sf-threads", type=int, default=1, help="Threads for Stockfish")
+    ap.add_argument("--hash", type=int, default=64, help="Hash MB for BrainSurgeryNN")
     args = ap.parse_args()
 
     sf_path = args.stockfish
@@ -154,12 +155,12 @@ def main():
         sf_path = r"C:\workspace\chess-prep\engine\stockfish.exe"
 
     total_games = args.pairs * 2
-    print(f"Match: BrainSurgeryNN (T={args.threads}) vs Stockfish (UCI_Elo={args.sf_elo}, T={args.sf_threads})"
+    print(f"Match: BrainSurgeryNN (T={args.threads}, H={args.hash}MB) vs Stockfish (UCI_Elo={args.sf_elo}, T={args.sf_threads})"
           f" | {total_games} games | TC {args.tc}+{args.inc}s | workers={args.workers}", flush=True)
 
     tasks = [
         (i + 1, OPENING_FENS[i % len(OPENING_FENS)], args.engine, sf_path,
-         args.sf_elo, args.tc, args.inc, args.threads, args.sf_threads)
+         args.sf_elo, args.tc, args.inc, args.threads, args.sf_threads, args.hash)
         for i in range(args.pairs)
     ]
 

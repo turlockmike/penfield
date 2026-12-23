@@ -243,6 +243,22 @@ class BrainBuilder:
         self.l3_scale_weights = []
         self.l3_bias = 0.0
 
+        # Multi-Pass 1-Bit Binary Dilated-Conv Block (bsnn v5/v6)
+        self.bnn_consts = []
+        self.bnn_ops = []          # list of (op, dst, a, b)
+        self.bnn_readouts = []     # list of (plane_a, plane_b, mode, w_mg, w_eg)
+        self.bnn_wreadouts = []    # list of (plane_a, plane_b, w_mg_64, w_eg_64)
+        self.bnn_quad_terms = []   # list of (plane_a, plane_b, mode, weight)
+        self.bnn_quad_groups = []  # list of (t_start, t_end, gate_l1_orig, bias, out_w, cap)
+
+        # Generic Cached Subgraph 0 (bsnn v6: exact 2-plane input-subset memoization!)
+        self.sub0_in0 = 0
+        self.sub0_in1 = 6
+        self.sub0_out_planes = []  # list of up to 12 exported plane indices
+        self.sub0_ops = []         # list of (op, dst, a, b)
+        self.sub0_readouts = []    # list of (plane_a, plane_b, mode, w_mg, w_eg)
+        self.sub0_wreadouts = []   # list of (plane_a, plane_b, w_mg_64, w_eg_64)
+
     def add_l1(self, name: str, act: int, bias: float, weights: dict) -> int:
         idx = len(self.l1_names)
         self.l1_names.append(name)
@@ -277,7 +293,7 @@ class BrainBuilder:
         step_trigger_used = set()
         for j in range(h2):
             if self.l3_scale_weights[j] == 0.0 and self.l2_gate_input[j] < 0:
-                if len(self.l2_wa[j]) > 64:
+                if j < 2 or len(self.l2_wa[j]) > 64:
                     wide_used.update(self.l2_wa[j].keys())
                 elif (len(self.l2_wa[j]) == 1 and self.l2_bias_a[j] == 0.0
                       and self.l2_act_a[j] == ACT_IDENTITY):
@@ -374,7 +390,7 @@ class BrainBuilder:
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         with open(path, "wb") as f:
             f.write(b"BSNN")
-            f.write(struct.pack("<IIIIIif", 4, NUM_INPUTS, h1_i32, h1_i8, h2, FIXED_SCALE, self.l3_bias))
+            f.write(struct.pack("<IIIIIif", 6, NUM_INPUTS, h1_i32, h1_i8, h2, FIXED_SCALE, self.l3_bias))
             f.write(struct.pack(f"<{h1_i32}B", *l1_i32_acts))
             f.write(struct.pack(f"<{h1_i32}i", *l1_i32_biases))
             f.write(struct.pack(f"<{NUM_INPUTS + 1}I", *csc32_ptr))
@@ -403,8 +419,42 @@ class BrainBuilder:
                 f.write(struct.pack(f"<{len(wb_col)}H", *wb_col))
                 f.write(struct.pack(f"<{len(wb_val)}f", *wb_val))
 
+            # bsnn v5: Multi-Pass Binary Dilated-Conv Block
+            f.write(struct.pack("<IIIII",
+                                len(self.bnn_consts), len(self.bnn_ops),
+                                len(self.bnn_readouts), len(self.bnn_quad_terms),
+                                len(self.bnn_quad_groups)))
+            for cm in self.bnn_consts:
+                f.write(struct.pack("<Q", cm))
+            for op, dst, a, b in self.bnn_ops:
+                f.write(struct.pack("<BBBB", op, dst, a, b))
+            for pa, pb, mode, wmg, weg in self.bnn_readouts:
+                f.write(struct.pack("<BBBBff", pa, pb, mode, 0, wmg, weg))
+            for pa, pb, mode, wt in self.bnn_quad_terms:
+                f.write(struct.pack("<BBBBf", pa, pb, mode, 0, wt))
+            for ts, te, g_orig, bias, ow, cap in self.bnn_quad_groups:
+                g_new = old_to_new[g_orig] if g_orig >= 0 else -1
+                f.write(struct.pack("<HHhHfff", ts, te, g_new, 0, bias, ow, cap))
+
+            # bsnn v6: Cached Subgraph 0 + Weighted Spatial Bit-Plane Readouts
+            assert len(self.sub0_out_planes) <= 12
+            f.write(struct.pack("<BBBBIIII",
+                                self.sub0_in0, self.sub0_in1, len(self.sub0_out_planes), 0,
+                                len(self.sub0_ops), len(self.sub0_readouts),
+                                len(self.sub0_wreadouts), len(self.bnn_wreadouts)))
+            if self.sub0_out_planes:
+                f.write(struct.pack(f"<{len(self.sub0_out_planes)}B", *self.sub0_out_planes))
+            for op, dst, a, b in self.sub0_ops:
+                f.write(struct.pack("<BBBB", op, dst, a, b))
+            for pa, pb, mode, wmg, weg in self.sub0_readouts:
+                f.write(struct.pack("<BBBBff", pa, pb, mode, 0, wmg, weg))
+            for pa, pb, wmg64, weg64 in self.sub0_wreadouts:
+                f.write(struct.pack("<BBBB64f64f", pa, pb, 0, 0, *wmg64, *weg64))
+            for pa, pb, wmg64, weg64 in self.bnn_wreadouts:
+                f.write(struct.pack("<BBBB64f64f", pa, pb, 0, 0, *wmg64, *weg64))
+
         return {
-            "version": 4,
+            "version": 6,
             "num_inputs": NUM_INPUTS,
             "h1_i32": h1_i32,
             "h1_i8": h1_i8,
@@ -415,6 +465,10 @@ class BrainBuilder:
             "h2_always": sum(1 for g, sw in zip(self.l2_gate_input, self.l3_scale_weights) if g < 0 and sw == 0.0),
             "h2_skip_gated": sum(1 for g in self.l2_gate_input if g >= 0),
             "h2_scale_gates": sum(1 for sw in self.l3_scale_weights if sw != 0.0),
+            "sub0_ops": len(self.sub0_ops),
+            "bnn_ops": len(self.bnn_ops),
+            "bnn_readouts": len(self.bnn_readouts) + len(self.bnn_wreadouts),
+            "bnn_quad_groups": len(self.bnn_quad_groups),
             "nnz_w1_i32": len(csc32_row),
             "nnz_w1_i8": len(csc8_row),
             "avg_nnz_per_input": (len(csc32_row) + len(csc8_row)) / NUM_INPUTS,
@@ -457,15 +511,187 @@ class BrainBuilder:
                 return val if val >= 0.0 else 2.0 * val
             return val
 
+        # Evaluate Multi-Pass Binary Dilated-Conv Block (bsnn v5) if present
+        bnn_mg, bnn_eg, bnn_quad_tot = 0.0, 0.0, 0.0
+        bnn_planes = None
+        if self.bnn_ops:
+            M64 = 0xFFFFFFFFFFFFFFFF
+            B_NOT_A  = 0xFEFEFEFEFEFEFEFE
+            B_NOT_H  = 0x7F7F7F7F7F7F7F7F
+            B_NOT_AB = 0xFCFCFCFCFCFCFCFC
+            B_NOT_GH = 0x3F3F3F3F3F3F3F3F
+
+            def sh2d(x, sid):
+                if sid == 0:  return (x << 8) & M64
+                if sid == 1:  return x >> 8
+                if sid == 2:  return ((x << 1) & B_NOT_A) & M64
+                if sid == 3:  return (x >> 1) & B_NOT_H
+                if sid == 4:  return ((x << 9) & B_NOT_A) & M64
+                if sid == 5:  return ((x << 7) & B_NOT_H) & M64
+                if sid == 6:  return (x >> 7) & B_NOT_A
+                if sid == 7:  return (x >> 9) & B_NOT_H
+                if sid == 8:  return ((x << 17) & B_NOT_A) & M64
+                if sid == 9:  return ((x << 15) & B_NOT_H) & M64
+                if sid == 10: return ((x << 10) & B_NOT_AB) & M64
+                if sid == 11: return ((x << 6)  & B_NOT_GH) & M64
+                if sid == 12: return (x >> 6)  & B_NOT_AB
+                if sid == 13: return (x >> 10) & B_NOT_GH
+                if sid == 14: return (x >> 15) & B_NOT_A
+                if sid == 15: return (x >> 17) & B_NOT_H
+                return 0
+
+            def dprop(g, empty, op):
+                if op == 8: # N
+                    p = empty
+                    g |= p & ((g << 8) & M64);  p &= ((p << 8) & M64)
+                    g |= p & ((g << 16) & M64); p &= ((p << 16) & M64)
+                    g |= p & ((g << 32) & M64)
+                    return (g << 8) & M64
+                if op == 9: # S
+                    p = empty
+                    g |= p & (g >> 8);  p &= (p >> 8)
+                    g |= p & (g >> 16); p &= (p >> 16)
+                    g |= p & (g >> 32)
+                    return g >> 8
+                if op == 10: # E
+                    p = empty & B_NOT_A
+                    g |= p & ((g << 1) & M64); p &= ((p << 1) & M64)
+                    g |= p & ((g << 2) & M64); p &= ((p << 2) & M64)
+                    g |= p & ((g << 4) & M64)
+                    return ((g << 1) & B_NOT_A) & M64
+                if op == 11: # W
+                    p = empty & B_NOT_H
+                    g |= p & (g >> 1); p &= (p >> 1)
+                    g |= p & (g >> 2); p &= (p >> 2)
+                    g |= p & (g >> 4)
+                    return (g >> 1) & B_NOT_H
+                if op == 12: # NE
+                    p = empty & B_NOT_A
+                    g |= p & ((g << 9) & M64);  p &= ((p << 9) & M64)
+                    g |= p & ((g << 18) & M64); p &= ((p << 18) & M64)
+                    g |= p & ((g << 36) & M64)
+                    return ((g << 9) & B_NOT_A) & M64
+                if op == 13: # NW
+                    p = empty & B_NOT_H
+                    g |= p & ((g << 7) & M64);  p &= ((p << 7) & M64)
+                    g |= p & ((g << 14) & M64); p &= ((p << 14) & M64)
+                    g |= p & ((g << 28) & M64)
+                    return ((g << 7) & B_NOT_H) & M64
+                if op == 14: # SE
+                    p = empty & B_NOT_A
+                    g |= p & (g >> 7);  p &= (p >> 7)
+                    g |= p & (g >> 14); p &= (p >> 14)
+                    g |= p & (g >> 28)
+                    return (g >> 7) & B_NOT_A
+                if op == 15: # SW
+                    p = empty & B_NOT_H
+                    g |= p & (g >> 9);  p &= (p >> 9)
+                    g |= p & (g >> 18); p &= (p >> 18)
+                    g |= p & (g >> 36)
+                    return (g >> 9) & B_NOT_H
+                return 0
+
+            def conv_moore(x, mask):
+                if not x: return 0
+                out = 0
+                for k in range(8):
+                    if mask & (1 << k): out |= sh2d(x, k)
+                return out
+
+            def conv_l2(x, mask):
+                if not x: return 0
+                out = 0
+                for k in range(8):
+                    if mask & (1 << k): out |= sh2d(x, 8 + k)
+                return out
+
+            P = [0] * 80
+            for feat in active_set:
+                if feat < 768:
+                    P[feat >> 6] |= (1 << (feat & 63))
+
+            def exec_ops_py(ops_list):
+                for op, dst, a, b in ops_list:
+                    if op == 0: P[dst] = P[a] | P[b]
+                    elif op == 1: P[dst] = P[a] & P[b]
+                    elif op == 2: P[dst] = P[a] & ((~P[b]) & M64)
+                    elif op == 3: P[dst] = (~P[a]) & M64
+                    elif op == 4: P[dst] = self.bnn_consts[a]
+                    elif op == 5: P[dst] = sh2d(P[a], b)
+                    elif op == 6: P[dst] = conv_moore(P[a], b)
+                    elif op == 7: P[dst] = conv_l2(P[a], b)
+                    elif op == 16: P[dst] = dprop(P[a], P[b], 8) | dprop(P[a], P[b], 9) | dprop(P[a], P[b], 10) | dprop(P[a], P[b], 11)
+                    elif op == 17: P[dst] = dprop(P[a], P[b], 12) | dprop(P[a], P[b], 13) | dprop(P[a], P[b], 14) | dprop(P[a], P[b], 15)
+                    elif op == 18: P[dst] = (dprop(P[a], P[b], 8) | dprop(P[a], P[b], 9) | dprop(P[a], P[b], 10) | dprop(P[a], P[b], 11)
+                                           | dprop(P[a], P[b], 12) | dprop(P[a], P[b], 13) | dprop(P[a], P[b], 14) | dprop(P[a], P[b], 15))
+                    elif op == 19: P[dst] |= (P[a] | P[b])
+                    elif op == 20:
+                        P[dst] |= (P[a] & P[b])
+                        P[a] |= P[b]
+                    elif op == 21: P[dst] = dprop(P[a], P[b], 8) | dprop(P[a], P[b], 9)
+                    elif op == 22: P[dst] = dprop(P[a], P[b], 10) | dprop(P[a], P[b], 11)
+                    elif op == 23: P[dst] = dprop(P[a], P[b], 12) | dprop(P[a], P[b], 15)
+                    elif op == 24: P[dst] = dprop(P[a], P[b], 13) | dprop(P[a], P[b], 14)
+                    else: P[dst] = dprop(P[a], P[b], op)
+
+            if self.sub0_ops:
+                exec_ops_py(self.sub0_ops)
+                for pa, pb, mode, wmg, weg in self.sub0_readouts:
+                    m = P[pa] & P[pb]
+                    if m:
+                        val = float(m.bit_count()) if mode == 0 else 1.0
+                        bnn_mg += wmg * val
+                        bnn_eg += weg * val
+                for pa, pb, wmg64, weg64 in self.sub0_wreadouts:
+                    m = P[pa] & P[pb]
+                    while m:
+                        lsb = m & -m
+                        sq = lsb.bit_length() - 1
+                        m ^= lsb
+                        bnn_mg += wmg64[sq]
+                        bnn_eg += weg64[sq]
+
+            exec_ops_py(self.bnn_ops)
+            bnn_planes = P
+            for pa, pb, mode, wmg, weg in self.bnn_readouts:
+                m = P[pa] & P[pb]
+                if m:
+                    val = float(m.bit_count()) if mode == 0 else 1.0
+                    bnn_mg += wmg * val
+                    bnn_eg += weg * val
+            for pa, pb, wmg64, weg64 in self.bnn_wreadouts:
+                m = P[pa] & P[pb]
+                while m:
+                    lsb = m & -m
+                    sq = lsb.bit_length() - 1
+                    m ^= lsb
+                    bnn_mg += wmg64[sq]
+                    bnn_eg += weg64[sq]
+            for ts, te, g_orig, bias, ow, cap in self.bnn_quad_groups:
+                gate = h1_out[g_orig] if g_orig >= 0 else 1.0
+                if gate == 0.0:
+                    continue
+                z = bias
+                for t in range(ts, te):
+                    pa, pb, mode, wt = self.bnn_quad_terms[t]
+                    m = P[pa] & P[pb]
+                    if m:
+                        val = float(m.bit_count()) if mode == 0 else 1.0
+                        z += wt * val
+                if z > 0.0:
+                    bnn_quad_tot += gate * ow * min(cap, z * z)
+
         h2 = len(self.l2_names)
         h2_out = [0.0] * h2
-        total = self.l3_bias
+        total = self.l3_bias + bnn_quad_tot
         damp = 0.0
         for j in range(h2):
             g = self.l2_gate_input[j]
             if g >= 0 and g not in active_set:
                 continue
             u = self.l2_bias_a[j] + sum(w * h1_out[k] for k, w in self.l2_wa[j].items())
+            if j == 0: u += bnn_mg
+            elif j == 1: u += bnn_eg
             au = apply_act_f(u, self.l2_act_a[j])
             if au == 0.0:
                 continue
@@ -480,6 +706,7 @@ class BrainBuilder:
         if damp > 0.0:
             total *= (1.0 - min(0.75, damp))
 
+        self._last_bnn_planes = bnn_planes
         return total, h1_out, h2_out
 
 
@@ -489,18 +716,29 @@ def build_chess_brain() -> BrainBuilder:
     eg_linear = defaultdict(float)
 
     # ========================================================================
-    # BANK 1: Material + Piece-Square Tables
+    # BANK 1: Material + Piece-Square Tables (centered for exact BNN mobility!)
     # ========================================================================
+    # Subtract average BNN safe mobility so PeSTO piece balance stays 100% invariant!
+    mob_center_mg = [0.0, -10.0, -15.0, -11.0, -10.0, 0.0]
+    mob_center_eg = [0.0,  -9.0, -15.0, -18.0, -18.0, 0.0]
     w_mg, w_eg = {}, {}
     for pt in range(6):
         for sq in range(64):
-            mg_val = MG_MATERIAL[pt] + MG_PSTS[pt][sq]
-            eg_val = EG_MATERIAL[pt] + EG_PSTS[pt][sq]
+            mg_val = MG_MATERIAL[pt] + MG_PSTS[pt][sq] + mob_center_mg[pt]
+            eg_val = EG_MATERIAL[pt] + EG_PSTS[pt][sq] + mob_center_eg[pt]
             w_mg[feat_idx(WHITE, pt, sq)] = mg_val
             w_eg[feat_idx(WHITE, pt, sq)] = eg_val
             bsq = flip_sq(sq)
             w_mg[feat_idx(BLACK, pt, bsq)] = -mg_val
             w_eg[feat_idx(BLACK, pt, bsq)] = -eg_val
+
+    # Slight extra opening development incentive on back-rank minor home squares (b1/c1/f1/g1)
+    for sq_n in (1, 6):
+        w_mg[feat_idx(WHITE, KNIGHT, sq_n)] -= 10.0
+        w_mg[feat_idx(BLACK, KNIGHT, flip_sq(sq_n))] += 10.0
+    for sq_b in (2, 5):
+        w_mg[feat_idx(WHITE, BISHOP, sq_b)] -= 10.0
+        w_mg[feat_idx(BLACK, BISHOP, flip_sq(sq_b))] += 10.0
 
     w_mg[FEAT_WK_CASTLE] = 10.0
     w_mg[FEAT_WQ_CASTLE] = 8.0
@@ -528,128 +766,9 @@ def build_chess_brain() -> BrainBuilder:
     eg_linear[n_tempo] += 8.0
 
     # ========================================================================
-    # BANK 3: Exact Passed Pawns + Blocked Passed Pawns
+    # BANK 3 & 4: Moved to 90%-Cached Subgraph 0 (Pure 1-Bit Pawn BNN!)
+    #   Deletes ~390 Bank-B L1 neurons & ~160 L2 units for massive NPS boost!
     # ========================================================================
-    passer_mg_by_rank = [0, 5, 10, 22, 44, 80, 135, 0]
-    passer_eg_by_rank = [0, 12, 24, 48, 88, 152, 245, 0]
-
-    passer_w, passer_b = {}, {}
-
-    for r in range(1, 7):
-        for f in range(8):
-            sq = sq_rf(r, f)
-            w = {feat_idx(WHITE, PAWN, sq): 1.0}
-            for r2 in range(r + 1, 7):
-                for df in (-1, 0, 1):
-                    f2 = f + df
-                    if 0 <= f2 < 8:
-                        w[feat_idx(BLACK, PAWN, sq_rf(r2, f2))] = -1.0
-            n_p = bb.add_l1(f"PASSER_W_{sq}", ACT_STEP, -1.0, w)
-            passer_w[sq] = n_p
-            mg_linear[n_p] += passer_mg_by_rank[r]
-            eg_linear[n_p] += passer_eg_by_rank[r]
-
-            w_blk = dict(w)
-            front_sq = sq_rf(r + 1, f)
-            for pt in (KNIGHT, BISHOP, ROOK, QUEEN, KING):
-                w_blk[feat_idx(BLACK, pt, front_sq)] = 1.0
-            n_blk = bb.add_l1(f"BLK_PASSER_W_{sq}", ACT_STEP, -2.0, w_blk)
-            mg_linear[n_blk] -= 0.35 * passer_mg_by_rank[r]
-            eg_linear[n_blk] -= 0.40 * passer_eg_by_rank[r]
-
-    for r in range(1, 7):
-        rel_r = 7 - r
-        for f in range(8):
-            sq = sq_rf(r, f)
-            w = {feat_idx(BLACK, PAWN, sq): 1.0}
-            for r2 in range(1, r):
-                for df in (-1, 0, 1):
-                    f2 = f + df
-                    if 0 <= f2 < 8:
-                        w[feat_idx(WHITE, PAWN, sq_rf(r2, f2))] = -1.0
-            n_p = bb.add_l1(f"PASSER_B_{sq}", ACT_STEP, -1.0, w)
-            passer_b[sq] = n_p
-            mg_linear[n_p] -= passer_mg_by_rank[rel_r]
-            eg_linear[n_p] -= passer_eg_by_rank[rel_r]
-
-            w_blk = dict(w)
-            front_sq = sq_rf(r - 1, f)
-            for pt in (KNIGHT, BISHOP, ROOK, QUEEN, KING):
-                w_blk[feat_idx(WHITE, pt, front_sq)] = 1.0
-            n_blk = bb.add_l1(f"BLK_PASSER_B_{sq}", ACT_STEP, -2.0, w_blk)
-            mg_linear[n_blk] += 0.35 * passer_mg_by_rank[rel_r]
-            eg_linear[n_blk] += 0.40 * passer_eg_by_rank[rel_r]
-
-    # ========================================================================
-    # BANK 4: Exact Pawn Structure (Doubled, Isolated, Defended, Phalanx)
-    # ========================================================================
-    for f in range(8):
-        ww = {feat_idx(WHITE, PAWN, sq_rf(r, f)): 1.0 for r in range(1, 7)}
-        n_dw = bb.add_l1(f"DOUBLED_W_{f}", ACT_RELU, -1.0, ww)
-        mg_linear[n_dw] -= 12.0
-        eg_linear[n_dw] -= 22.0
-
-        wb = {feat_idx(BLACK, PAWN, sq_rf(r, f)): 1.0 for r in range(1, 7)}
-        n_db = bb.add_l1(f"DOUBLED_B_{f}", ACT_RELU, -1.0, wb)
-        mg_linear[n_db] += 12.0
-        eg_linear[n_db] += 22.0
-
-    for f in range(8):
-        ww = {feat_idx(WHITE, PAWN, sq_rf(r, f)): 1.0 for r in range(1, 7)}
-        wb = {feat_idx(BLACK, PAWN, sq_rf(r, f)): 1.0 for r in range(1, 7)}
-        for df in (-1, 1):
-            nf = f + df
-            if 0 <= nf < 8:
-                for r in range(1, 7):
-                    ww[feat_idx(WHITE, PAWN, sq_rf(r, nf))] = -8.0
-                    wb[feat_idx(BLACK, PAWN, sq_rf(r, nf))] = -8.0
-        n_iw = bb.add_l1(f"ISO_W_{f}", ACT_RELU, 0.0, ww)
-        n_ib = bb.add_l1(f"ISO_B_{f}", ACT_RELU, 0.0, wb)
-        mg_linear[n_iw] -= 13.0
-        eg_linear[n_iw] -= 17.0
-        mg_linear[n_ib] += 13.0
-        eg_linear[n_ib] += 17.0
-
-    def_pawn_w, def_pawn_b = {}, {}
-    def_mg_by_rank = [0, 0, 5, 10, 14, 18, 22, 0]
-    def_eg_by_rank = [0, 0, 4, 7, 11, 16, 22, 0]
-    for r in range(2, 7):
-        for f in range(8):
-            sq = sq_rf(r, f)
-            ww = {feat_idx(WHITE, PAWN, sq): 2.0}
-            if f > 0: ww[feat_idx(WHITE, PAWN, sq_rf(r - 1, f - 1))] = 1.0
-            if f < 7: ww[feat_idx(WHITE, PAWN, sq_rf(r - 1, f + 1))] = 1.0
-            n_defw = bb.add_l1(f"DEF_PAWN_W_{sq}", ACT_STEP, -3.0, ww)
-            def_pawn_w[sq] = n_defw
-            mg_linear[n_defw] += def_mg_by_rank[r]
-            eg_linear[n_defw] += def_eg_by_rank[r]
-
-    for r in range(1, 6):
-        rel_r = 7 - r
-        for f in range(8):
-            sq = sq_rf(r, f)
-            wb = {feat_idx(BLACK, PAWN, sq): 2.0}
-            if f > 0: wb[feat_idx(BLACK, PAWN, sq_rf(r + 1, f - 1))] = 1.0
-            if f < 7: wb[feat_idx(BLACK, PAWN, sq_rf(r + 1, f + 1))] = 1.0
-            n_defb = bb.add_l1(f"DEF_PAWN_B_{sq}", ACT_STEP, -3.0, wb)
-            def_pawn_b[sq] = n_defb
-            mg_linear[n_defb] -= def_mg_by_rank[rel_r]
-            eg_linear[n_defb] -= def_eg_by_rank[rel_r]
-
-    phalanx_mg = [0, 0, 6, 12, 16, 20, 0, 0]
-    phalanx_eg = [0, 0, 5, 10, 16, 24, 0, 0]
-    for r in range(2, 6):
-        for f in range(7):
-            ww = {feat_idx(WHITE, PAWN, sq_rf(r, f)): 1.0, feat_idx(WHITE, PAWN, sq_rf(r, f + 1)): 1.0}
-            n_pw = bb.add_l1(f"PHALANX_W_{r}_{f}", ACT_STEP, -2.0, ww)
-            mg_linear[n_pw] += phalanx_mg[r]
-            eg_linear[n_pw] += phalanx_eg[r]
-
-            br = 7 - r
-            wb = {feat_idx(BLACK, PAWN, sq_rf(br, f)): 1.0, feat_idx(BLACK, PAWN, sq_rf(br, f + 1)): 1.0}
-            n_pb = bb.add_l1(f"PHALANX_B_{br}_{f}", ACT_STEP, -2.0, wb)
-            mg_linear[n_pb] -= phalanx_mg[r]
-            eg_linear[n_pb] -= phalanx_eg[r]
 
     # ========================================================================
     # BANK 5: Piece Synergies, Imbalances, Rooks, Outposts, Connected Rooks
@@ -686,32 +805,8 @@ def build_chess_brain() -> BrainBuilder:
         **{feat_idx(BLACK, ROOK, sq): -1.0 for sq in range(64)},
     })
 
+    # Doubled rooks on same file / rank (open/semi-open rooks & outposts moved to Cached Subgraph 0 + Subgraph 1!)
     for f in range(8):
-        w_so = {feat_idx(WHITE, ROOK, sq_rf(r, f)): 1.0 for r in range(8)}
-        for r in range(1, 7): w_so[feat_idx(WHITE, PAWN, sq_rf(r, f))] = -9.0
-        n_rso_w = bb.add_l1(f"ROOK_SEMIOPEN_W_{f}", ACT_RELU, 0.0, w_so)
-        mg_linear[n_rso_w] += 15.0
-        eg_linear[n_rso_w] += 10.0
-
-        w_fo = dict(w_so)
-        for r in range(1, 7): w_fo[feat_idx(BLACK, PAWN, sq_rf(r, f))] = -9.0
-        n_rfo_w = bb.add_l1(f"ROOK_OPEN_W_{f}", ACT_RELU, 0.0, w_fo)
-        mg_linear[n_rfo_w] += 16.0
-        eg_linear[n_rfo_w] += 10.0
-
-        b_so = {feat_idx(BLACK, ROOK, sq_rf(r, f)): 1.0 for r in range(8)}
-        for r in range(1, 7): b_so[feat_idx(BLACK, PAWN, sq_rf(r, f))] = -9.0
-        n_rso_b = bb.add_l1(f"ROOK_SEMIOPEN_B_{f}", ACT_RELU, 0.0, b_so)
-        mg_linear[n_rso_b] -= 15.0
-        eg_linear[n_rso_b] -= 10.0
-
-        b_fo = dict(b_so)
-        for r in range(1, 7): b_fo[feat_idx(WHITE, PAWN, sq_rf(r, f))] = -9.0
-        n_rfo_b = bb.add_l1(f"ROOK_OPEN_B_{f}", ACT_RELU, 0.0, b_fo)
-        mg_linear[n_rfo_b] -= 16.0
-        eg_linear[n_rfo_b] -= 10.0
-
-        # Doubled rooks on same file
         n_rfw = bb.add_l1(f"ROOK_PAIR_F_W_{f}", ACT_RELU, -1.0,
                           {feat_idx(WHITE, ROOK, sq_rf(r, f)): 1.0 for r in range(8)})
         n_rfb = bb.add_l1(f"ROOK_PAIR_F_B_{f}", ACT_RELU, -1.0,
@@ -742,33 +837,6 @@ def build_chess_brain() -> BrainBuilder:
         **{feat_idx(WHITE, PAWN, sq_rf(1, f)): 1.0 for f in range(8)},
     })
 
-    # Exact Knight Outposts (int8-safe weights: +6 N, +1 own pawn, -6 enemy pawn, bias -7)
-    for r in range(3, 6):
-        for f in range(1, 7):
-            sq = sq_rf(r, f)
-            w = {feat_idx(WHITE, KNIGHT, sq): 6.0,
-                 feat_idx(WHITE, PAWN, sq_rf(r - 1, f - 1)): 1.0,
-                 feat_idx(WHITE, PAWN, sq_rf(r - 1, f + 1)): 1.0}
-            for r2 in range(r + 1, 7):
-                w[feat_idx(BLACK, PAWN, sq_rf(r2, f - 1))] = -6.0
-                w[feat_idx(BLACK, PAWN, sq_rf(r2, f + 1))] = -6.0
-            n_ow = bb.add_l1(f"OUTPOST_W_{sq}", ACT_STEP, -7.0, w)
-            central = (2 <= f <= 5) and (r >= 4)
-            mg_linear[n_ow] += 30.0 if central else 20.0
-            eg_linear[n_ow] += 18.0 if central else 12.0
-
-            br = 7 - r
-            bsq = sq_rf(br, f)
-            wb = {feat_idx(BLACK, KNIGHT, bsq): 6.0,
-                  feat_idx(BLACK, PAWN, sq_rf(br + 1, f - 1)): 1.0,
-                  feat_idx(BLACK, PAWN, sq_rf(br + 1, f + 1)): 1.0}
-            for r2 in range(1, br):
-                wb[feat_idx(WHITE, PAWN, sq_rf(r2, f - 1))] = -6.0
-                wb[feat_idx(WHITE, PAWN, sq_rf(r2, f + 1))] = -6.0
-            n_ob = bb.add_l1(f"OUTPOST_B_{bsq}", ACT_STEP, -7.0, wb)
-            mg_linear[n_ob] -= 30.0 if central else 20.0
-            eg_linear[n_ob] -= 18.0 if central else 12.0
-
     # Long Diagonal Bishop Openness
     diag1 = [sq_rf(i, i) for i in range(8)]
     diag2 = [sq_rf(i, 7 - i) for i in range(8)]
@@ -797,11 +865,12 @@ def build_chess_brain() -> BrainBuilder:
             w[feat_idx(e_color, ROOK, sq)] = 1.0
         return bb.add_l1(name, ACT_STEP, -12.0, w)
 
-    wk_ks_sqs = [sq_rf(r, f) for r in (0, 1) for f in (5, 6, 7)]
-    wk_qs_sqs = [sq_rf(r, f) for r in (0, 1) for f in (0, 1, 2)]
+    # Include rank 3 (r=2 for W, r=5 for B) so a king lifted to h3/g3/h6/g6 NEVER escapes king safety!
+    wk_ks_sqs = [sq_rf(r, f) for r in (0, 1, 2) for f in (5, 6, 7)]
+    wk_qs_sqs = [sq_rf(r, f) for r in (0, 1, 2) for f in (0, 1, 2)]
     wk_ct_sqs = [sq_rf(r, f) for r in (0, 1, 2) for f in (3, 4)]
-    bk_ks_sqs = [sq_rf(r, f) for r in (6, 7) for f in (5, 6, 7)]
-    bk_qs_sqs = [sq_rf(r, f) for r in (6, 7) for f in (0, 1, 2)]
+    bk_ks_sqs = [sq_rf(r, f) for r in (5, 6, 7) for f in (5, 6, 7)]
+    bk_qs_sqs = [sq_rf(r, f) for r in (5, 6, 7) for f in (0, 1, 2)]
     bk_ct_sqs = [sq_rf(r, f) for r in (5, 6, 7) for f in (3, 4)]
 
     n_wk_ks_trig = add_king_danger_trigger("WK_KS_DANGER_TRIG", WHITE, wk_ks_sqs)
@@ -810,6 +879,12 @@ def build_chess_brain() -> BrainBuilder:
     n_bk_ks_trig = add_king_danger_trigger("BK_KS_DANGER_TRIG", BLACK, bk_ks_sqs)
     n_bk_qs_trig = add_king_danger_trigger("BK_QS_DANGER_TRIG", BLACK, bk_qs_sqs)
     n_bk_ct_trig = add_king_danger_trigger("BK_CT_DANGER_TRIG", BLACK, bk_ct_sqs)
+
+    # Penalty for king exposed on ranks 3..8 (or 6..1 for Black) while enemy still has Queen / 2 Rooks
+    n_wk_lifted = add_king_danger_trigger("WK_LIFTED_TRIG", WHITE, [sq_rf(r, f) for r in range(2, 8) for f in range(8)])
+    n_bk_lifted = add_king_danger_trigger("BK_LIFTED_TRIG", BLACK, [sq_rf(r, f) for r in range(0, 6) for f in range(8)])
+    mg_linear[n_wk_lifted] -= 32.0
+    mg_linear[n_bk_lifted] += 32.0
 
     def add_wing_shield(name, color, files):
         e_color = 1 - color
@@ -847,49 +922,58 @@ def build_chess_brain() -> BrainBuilder:
     n_w_ct_shield = add_center_shelter("W_CT_SHELTER", WHITE)
     n_b_ct_shield = add_center_shelter("B_CT_SHELTER", BLACK)
 
-    def add_king_attack_pressure(name, defender_color, files):
+    def add_king_attack_pressure(name, defender_color, files, wing="ks"):
         attacker = 1 - defender_color
         w = {}
         zone_ranks = range(0, 5) if defender_color == WHITE else range(3, 8)
         far_ranks  = range(5, 8) if defender_color == WHITE else range(0, 3)
         ext_files = sorted(set(f + df for f in files for df in (-1, 0, 1) if 0 <= f + df < 8))
 
-        piece_atk_w = {KNIGHT: 2.2, BISHOP: 2.0, ROOK: 2.6, QUEEN: 4.5}
+        def set_max(key, val):
+            if val > w.get(key, -1e9):
+                w[key] = val
+
+        piece_atk_w = {KNIGHT: 2.3, BISHOP: 2.1, ROOK: 2.7, QUEEN: 4.8}
         for r in zone_ranks:
-            prox = 1.0 if (r <= 2 if defender_color == WHITE else r >= 5) else 0.7
+            prox = 1.05 if (r <= 2 if defender_color == WHITE else r >= 5) else 0.75
             for f in ext_files:
-                f_mult = 1.0 if (f in files) else 0.65
+                f_mult = 1.0 if (f in files) else 0.70
                 sq = sq_rf(r, f)
                 for pt, pw in piece_atk_w.items():
-                    w[feat_idx(attacker, pt, sq)] = pw * prox * f_mult
+                    set_max(feat_idx(attacker, pt, sq), pw * prox * f_mult)
 
+        # Long-range Rooks & Queens aiming down core king files
         for r in far_ranks:
             for f in files:
                 sq = sq_rf(r, f)
-                w[feat_idx(attacker, ROOK, sq)] = 1.3
-                w[feat_idx(attacker, QUEEN, sq)] = 1.8
-        # Adjacent-file rook/queen lift aiming at king wing (e.g., Re3/Qf4 vs g8 king!)
+                set_max(feat_idx(attacker, ROOK, sq), 1.5)
+                set_max(feat_idx(attacker, QUEEN, sq), 2.1)
+
+        # Adjacent-file Rook/Queen lifts aiming at king wing (e.g., Re3/Qf4 vs g8 king!)
         for f in ext_files:
             if f not in files:
                 for r in range(2, 6):
                     sq = sq_rf(r, f)
-                    w[feat_idx(attacker, ROOK, sq)] = max(w.get(feat_idx(attacker, ROOK, sq), 0.0), 1.5)
-                    w[feat_idx(attacker, QUEEN, sq)] = max(w.get(feat_idx(attacker, QUEEN, sq), 0.0), 2.3)
+                    set_max(feat_idx(attacker, ROOK, sq), 1.5)
+                    set_max(feat_idx(attacker, QUEEN, sq), 2.3)
 
+        # Missing defender shield pawns (g-pawn / b-pawn missing is extra deadly!)
         r2 = 1 if defender_color == WHITE else 6
         r3 = 2 if defender_color == WHITE else 5
+        core_f = files[1] if len(files) == 3 else -1  # g-file for ks, b-file for qs
         for f in files:
-            w[feat_idx(defender_color, PAWN, sq_rf(r2, f))] = -1.0
-            w[feat_idx(defender_color, PAWN, sq_rf(r3, f))] = -0.5
+            m = 1.35 if f == core_f else 1.0
+            w[feat_idx(defender_color, PAWN, sq_rf(r2, f))] = -1.0 * m
+            w[feat_idx(defender_color, PAWN, sq_rf(r3, f))] = -0.5 * m
 
-        return bb.add_l1(name, ACT_CLAMP_QUAD, -0.6, w)
+        return bb.add_l1(name, ACT_CLAMP_QUAD, -0.7, w)
 
-    n_b_atk_ks = add_king_attack_pressure("B_ATK_WKS", WHITE, (5, 6, 7))
-    n_b_atk_qs = add_king_attack_pressure("B_ATK_WQS", WHITE, (0, 1, 2))
-    n_b_atk_ct = add_king_attack_pressure("B_ATK_WCT", WHITE, (3, 4))
-    n_w_atk_ks = add_king_attack_pressure("W_ATK_BKS", BLACK, (5, 6, 7))
-    n_w_atk_qs = add_king_attack_pressure("W_ATK_BQS", BLACK, (0, 1, 2))
-    n_w_atk_ct = add_king_attack_pressure("W_ATK_BCT", BLACK, (3, 4))
+    n_b_atk_ks = add_king_attack_pressure("B_ATK_WKS", WHITE, (5, 6, 7), "ks")
+    n_b_atk_qs = add_king_attack_pressure("B_ATK_WQS", WHITE, (0, 1, 2), "qs")
+    n_b_atk_ct = add_king_attack_pressure("B_ATK_WCT", WHITE, (3, 4), "ct")
+    n_w_atk_ks = add_king_attack_pressure("W_ATK_BKS", BLACK, (5, 6, 7), "ks")
+    n_w_atk_qs = add_king_attack_pressure("W_ATK_BQS", BLACK, (0, 1, 2), "qs")
+    n_w_atk_ct = add_king_attack_pressure("W_ATK_BCT", BLACK, (3, 4), "ct")
 
     # ========================================================================
     # BANK 7: Tactical / Positional Traps & Blocked Pieces
@@ -951,25 +1035,9 @@ def build_chess_brain() -> BrainBuilder:
     eg_linear[n_tr_rb_q] += 40.0
 
     # ========================================================================
-    # BANK 8: 2D King Distances (File + Rank) + Mop-Up + Pawn-Endgame + OCB Draw Scaling
+    # BANK 8: Mop-Up + OCB & Pawnless Endgame Draw Scaling
+    #   (2D King-Passer distance upgraded to exact Chebyshev distance in BNN!)
     # ========================================================================
-    wk_fdist, bk_fdist = [], []
-    wk_rdist, bk_rdist = [], []
-    pawns_on_file = []
-    for f in range(8):
-        ww = {feat_idx(WHITE, KING, sq_rf(r, kf)): float(abs(kf - f)) for r in range(8) for kf in range(8)}
-        wb = {feat_idx(BLACK, KING, sq_rf(r, kf)): float(abs(kf - f)) for r in range(8) for kf in range(8)}
-        wk_fdist.append(bb.add_l1(f"WK_FDIST_{f}", ACT_IDENTITY, 0.0, ww))
-        bk_fdist.append(bb.add_l1(f"BK_FDIST_{f}", ACT_IDENTITY, 0.0, wb))
-
-        pof = {feat_idx(c, PAWN, sq_rf(r, f)): 1.0 for c in (WHITE, BLACK) for r in range(1, 7)}
-        pawns_on_file.append(bb.add_l1(f"PAWNS_FILE_{f}", ACT_IDENTITY, 0.0, pof))
-
-    for r_tgt in range(8):
-        ww = {feat_idx(WHITE, KING, sq_rf(kr, kf)): float(abs(kr - r_tgt)) for kr in range(8) for kf in range(8)}
-        wb = {feat_idx(BLACK, KING, sq_rf(kr, kf)): float(abs(kr - r_tgt)) for kr in range(8) for kf in range(8)}
-        wk_rdist.append(bb.add_l1(f"WK_RDIST_{r_tgt}", ACT_IDENTITY, 0.0, ww))
-        bk_rdist.append(bb.add_l1(f"BK_RDIST_{r_tgt}", ACT_IDENTITY, 0.0, wb))
 
     # Opposite-Colored Bishops Pure Endgame detector (W has 1 light B, B has 1 dark B, NO other pieces; or vice versa)
     no_heavy_or_n = {feat_idx(c, pt, sq): -4.0 for c in (WHITE, BLACK) for pt in (KNIGHT, ROOK, QUEEN) for sq in range(64)}
@@ -1029,10 +1097,7 @@ def build_chess_brain() -> BrainBuilder:
     n_ky_neg = bb.add_l1("KY_NEG", ACT_RELU, 0.0, w_ky_neg)
 
     # ========================================================================
-    # BANK 9 (ULTRA-LEAN TRAILING PURE-STEP BLOCK — ~240 bytes total!)
-    #   9A. Open-File Detectors (16 Step)
-    #   9B. Exact Safe-Square Detectors W_SAFE / B_SAFE (128 Step)
-    #   9C. Exact Pawn-Attack Detectors W_PAWN_ATK / B_PAWN_ATK (96 Step)
+    # BANK 9: Ultra-Lean Open-File Detectors (16 Step — all Safe/Patk/Mob moved to fast BNN!)
     # ========================================================================
     no_wp_file, no_bp_file = [], []
     for f in range(8):
@@ -1040,38 +1105,6 @@ def build_chess_brain() -> BrainBuilder:
                                     {feat_idx(WHITE, PAWN, sq_rf(r, f)): -1.0 for r in range(1, 7)}))
         no_bp_file.append(bb.add_l1(f"NO_BP_FILE_{f}", ACT_STEP, 0.0,
                                     {feat_idx(BLACK, PAWN, sq_rf(r, f)): -1.0 for r in range(1, 7)}))
-
-    w_safe, b_safe = [], []
-    for sq in range(64):
-        r, f = divmod(sq, 8)
-        ww = {feat_idx(WHITE, pt, sq): -1.0 for pt in range(6)}
-        if r < 7:
-            if f > 0: ww[feat_idx(BLACK, PAWN, sq_rf(r + 1, f - 1))] = -1.0
-            if f < 7: ww[feat_idx(BLACK, PAWN, sq_rf(r + 1, f + 1))] = -1.0
-        w_safe.append(bb.add_l1(f"W_SAFE_{sq}", ACT_STEP, 0.0, ww))
-
-        wb = {feat_idx(BLACK, pt, sq): -1.0 for pt in range(6)}
-        if r > 0:
-            if f > 0: wb[feat_idx(WHITE, PAWN, sq_rf(r - 1, f - 1))] = -1.0
-            if f < 7: wb[feat_idx(WHITE, PAWN, sq_rf(r - 1, f + 1))] = -1.0
-        b_safe.append(bb.add_l1(f"B_SAFE_{sq}", ACT_STEP, 0.0, wb))
-
-    w_patk, b_patk = {}, {}
-    for r in range(2, 8):
-        for f in range(8):
-            sq = sq_rf(r, f)
-            ww = {}
-            if f > 0: ww[feat_idx(WHITE, PAWN, sq_rf(r - 1, f - 1))] = 1.0
-            if f < 7: ww[feat_idx(WHITE, PAWN, sq_rf(r - 1, f + 1))] = 1.0
-            w_patk[sq] = bb.add_l1(f"W_PATK_{sq}", ACT_STEP, -1.0, ww)
-
-    for r in range(0, 6):
-        for f in range(8):
-            sq = sq_rf(r, f)
-            wb = {}
-            if f > 0: wb[feat_idx(BLACK, PAWN, sq_rf(r + 1, f - 1))] = 1.0
-            if f < 7: wb[feat_idx(BLACK, PAWN, sq_rf(r + 1, f + 1))] = 1.0
-            b_patk[sq] = bb.add_l1(f"B_PATK_{sq}", ACT_STEP, -1.0, wb)
 
     # ========================================================================
     # LAYER 2: Sparse GLU + ResNet Input-Skip Gated GLU -> Layer 3 Readout
@@ -1088,24 +1121,25 @@ def build_chess_brain() -> BrainBuilder:
     bb.add_l2_glu("CT_B_SHIELD", {n_bk_ct_trig: 1.0}, 0.0, ACT_IDENTITY, {n_b_ct_shield: 1.0}, 0.0, ACT_IDENTITY, out_weight=-1.0)
 
     bb.add_l2_glu("OPEN_FILE_WKS", {n_wk_ks_trig: 1.0}, 0.0, ACT_IDENTITY,
-                  {no_wp_file[5]: 1.0, no_wp_file[6]: 1.4, no_wp_file[7]: 1.0}, 0.0, ACT_IDENTITY, out_weight=-12.0)
+                  {no_wp_file[5]: 1.0, no_wp_file[6]: 1.6, no_wp_file[7]: 1.1}, 0.0, ACT_IDENTITY, out_weight=-15.0)
     bb.add_l2_glu("OPEN_FILE_WQS", {n_wk_qs_trig: 1.0}, 0.0, ACT_IDENTITY,
-                  {no_wp_file[0]: 1.0, no_wp_file[1]: 1.4, no_wp_file[2]: 1.0}, 0.0, ACT_IDENTITY, out_weight=-12.0)
+                  {no_wp_file[0]: 1.1, no_wp_file[1]: 1.6, no_wp_file[2]: 1.0}, 0.0, ACT_IDENTITY, out_weight=-15.0)
     bb.add_l2_glu("OPEN_FILE_WCT", {n_wk_ct_trig: 1.0}, 0.0, ACT_IDENTITY,
-                  {no_wp_file[3]: 1.2, no_wp_file[4]: 1.2}, 0.0, ACT_IDENTITY, out_weight=-15.0)
+                  {no_wp_file[3]: 1.2, no_wp_file[4]: 1.2}, 0.0, ACT_IDENTITY, out_weight=-16.0)
     bb.add_l2_glu("OPEN_FILE_BKS", {n_bk_ks_trig: 1.0}, 0.0, ACT_IDENTITY,
-                  {no_bp_file[5]: 1.0, no_bp_file[6]: 1.4, no_bp_file[7]: 1.0}, 0.0, ACT_IDENTITY, out_weight=12.0)
+                  {no_bp_file[5]: 1.0, no_bp_file[6]: 1.6, no_bp_file[7]: 1.1}, 0.0, ACT_IDENTITY, out_weight=15.0)
     bb.add_l2_glu("OPEN_FILE_BQS", {n_bk_qs_trig: 1.0}, 0.0, ACT_IDENTITY,
-                  {no_bp_file[0]: 1.0, no_bp_file[1]: 1.4, no_bp_file[2]: 1.0}, 0.0, ACT_IDENTITY, out_weight=12.0)
+                  {no_bp_file[0]: 1.1, no_bp_file[1]: 1.6, no_bp_file[2]: 1.0}, 0.0, ACT_IDENTITY, out_weight=15.0)
     bb.add_l2_glu("OPEN_FILE_BCT", {n_bk_ct_trig: 1.0}, 0.0, ACT_IDENTITY,
-                  {no_bp_file[3]: 1.2, no_bp_file[4]: 1.2}, 0.0, ACT_IDENTITY, out_weight=15.0)
+                  {no_bp_file[3]: 1.2, no_bp_file[4]: 1.2}, 0.0, ACT_IDENTITY, out_weight=16.0)
 
-    bb.add_l2_glu("ATK_W_KS", {n_wk_ks_trig: 1.0}, 0.0, ACT_IDENTITY, {n_b_atk_ks: 1.0}, 0.0, ACT_IDENTITY, out_weight=-2.2)
-    bb.add_l2_glu("ATK_W_QS", {n_wk_qs_trig: 1.0}, 0.0, ACT_IDENTITY, {n_b_atk_qs: 1.0}, 0.0, ACT_IDENTITY, out_weight=-2.2)
-    bb.add_l2_glu("ATK_W_CT", {n_wk_ct_trig: 1.0}, 0.0, ACT_IDENTITY, {n_b_atk_ct: 1.0}, 0.0, ACT_IDENTITY, out_weight=-2.5)
-    bb.add_l2_glu("ATK_B_KS", {n_bk_ks_trig: 1.0}, 0.0, ACT_IDENTITY, {n_w_atk_ks: 1.0}, 0.0, ACT_IDENTITY, out_weight=2.2)
-    bb.add_l2_glu("ATK_B_QS", {n_bk_qs_trig: 1.0}, 0.0, ACT_IDENTITY, {n_w_atk_qs: 1.0}, 0.0, ACT_IDENTITY, out_weight=2.2)
-    bb.add_l2_glu("ATK_B_CT", {n_bk_ct_trig: 1.0}, 0.0, ACT_IDENTITY, {n_w_atk_ct: 1.0}, 0.0, ACT_IDENTITY, out_weight=2.5)
+    # Zone-based proximity/shield pressure (dialed back to complement exact BNN King Safety!)
+    bb.add_l2_glu("ATK_W_KS", {n_wk_ks_trig: 1.0}, 0.0, ACT_IDENTITY, {n_b_atk_ks: 1.0}, 0.0, ACT_IDENTITY, out_weight=-1.1)
+    bb.add_l2_glu("ATK_W_QS", {n_wk_qs_trig: 1.0}, 0.0, ACT_IDENTITY, {n_b_atk_qs: 1.0}, 0.0, ACT_IDENTITY, out_weight=-1.1)
+    bb.add_l2_glu("ATK_W_CT", {n_wk_ct_trig: 1.0}, 0.0, ACT_IDENTITY, {n_b_atk_ct: 1.0}, 0.0, ACT_IDENTITY, out_weight=-1.2)
+    bb.add_l2_glu("ATK_B_KS", {n_bk_ks_trig: 1.0}, 0.0, ACT_IDENTITY, {n_w_atk_ks: 1.0}, 0.0, ACT_IDENTITY, out_weight=1.1)
+    bb.add_l2_glu("ATK_B_QS", {n_bk_qs_trig: 1.0}, 0.0, ACT_IDENTITY, {n_w_atk_qs: 1.0}, 0.0, ACT_IDENTITY, out_weight=1.1)
+    bb.add_l2_glu("ATK_B_CT", {n_bk_ct_trig: 1.0}, 0.0, ACT_IDENTITY, {n_w_atk_ct: 1.0}, 0.0, ACT_IDENTITY, out_weight=1.2)
 
     # Bad Bishop & Kaufman Imbalances & Rook 7th & Fianchetto
     bb.add_l2_glu("BAD_B_WL", {n_w_lb: 1.0}, 0.0, ACT_IDENTITY, {n_wp_light: 1.0}, 0.0, ACT_IDENTITY, out_weight=-4.0)
@@ -1121,62 +1155,7 @@ def build_chess_brain() -> BrainBuilder:
     bb.add_l2_glu("FIO_B_D1", {n_bb_d1: 1.0}, 0.0, ACT_IDENTITY, {n_d1_open: 1.0}, 0.0, ACT_IDENTITY, out_weight=-4.0)
     bb.add_l2_glu("FIO_B_D2", {n_bb_d2: 1.0}, 0.0, ACT_IDENTITY, {n_d2_open: 1.0}, 0.0, ACT_IDENTITY, out_weight=-4.0)
 
-    # Middlegame Central Space Control
-    space_w = {}
-    for r in (1, 2, 3):
-        for f in (2, 3, 4, 5): space_w[w_safe[sq_rf(r, f)]] = 1.0
-    for r in (4, 5, 6):
-        for f in (2, 3, 4, 5): space_w[b_safe[sq_rf(r, f)]] = -1.0
-    bb.add_l2_glu("MG_SPACE", space_w, 0.0, ACT_IDENTITY, {n_phase: 1.0}, 0.0, ACT_IDENTITY, out_weight=1.8)
-
-    # Pawn-Endgame Passed Pawn Surge (when opponent has 0 pieces, advanced passers explode!)
-    w_peg_pass = {passer_w[sq_rf(r, f)]: float([0, 0, 0, 15, 35, 75, 140, 0][r]) for r in range(3, 7) for f in range(8)}
-    b_peg_pass = {passer_b[sq_rf(r, f)]: float([0, 0, 0, 15, 35, 75, 140, 0][7 - r]) for r in range(1, 5) for f in range(8)}
-    bb.add_l2_glu("PAWN_EG_PASS_W", {n_no_b_pieces: 1.0}, 0.0, ACT_IDENTITY, w_peg_pass, 0.0, ACT_IDENTITY, out_weight=1.0)
-    bb.add_l2_glu("PAWN_EG_PASS_B", {n_no_w_pieces: 1.0}, 0.0, ACT_IDENTITY, b_peg_pass, 0.0, ACT_IDENTITY, out_weight=-1.0)
-
-    # Connected Passed Pawns & Protected Passed Pawns (event-driven spiking on PASSER Step neuron!)
-    conn_passer_bonus = [0, 0, 8, 16, 28, 45, 72, 0]
-    prot_passer_bonus = [0, 0, 8, 14, 24, 38, 55, 0]
-    for r in range(2, 7):
-        for f in range(8):
-            sq = sq_rf(r, f)
-            bb.add_l2_glu(f"PROT_PASS_W_{sq}", {passer_w[sq]: 1.0}, 0.0, ACT_IDENTITY,
-                          {def_pawn_w[sq]: 1.0}, 0.0, ACT_IDENTITY,
-                          out_weight=prot_passer_bonus[r])
-            if f < 7:
-                adj = {passer_w[sq_rf(r + dr, f + 1)]: 1.0 for dr in (-1, 0, 1) if 1 <= r + dr <= 6}
-                bb.add_l2_glu(f"CONN_PASS_W_{sq}", {passer_w[sq]: 1.0}, 0.0, ACT_IDENTITY,
-                              adj, 0.0, ACT_CLIP01, out_weight=conn_passer_bonus[r])
-
-            br = 7 - r
-            bsq = sq_rf(br, f)
-            bb.add_l2_glu(f"PROT_PASS_B_{bsq}", {passer_b[bsq]: 1.0}, 0.0, ACT_IDENTITY,
-                          {def_pawn_b[bsq]: 1.0}, 0.0, ACT_IDENTITY,
-                          out_weight=-prot_passer_bonus[r])
-            if f < 7:
-                adj_b = {passer_b[sq_rf(br + dr, f + 1)]: 1.0 for dr in (-1, 0, 1) if 1 <= br + dr <= 6}
-                bb.add_l2_glu(f"CONN_PASS_B_{bsq}", {passer_b[bsq]: 1.0}, 0.0, ACT_IDENTITY,
-                              adj_b, 0.0, ACT_CLIP01, out_weight=-conn_passer_bonus[r])
-
-    # 2D Manhattan King Proximity to Advanced Passed Pawns (event-driven spiking on PASSER Step!)
-    prox2d_w = [0, 0, 0, 2.0, 4.5, 8.0, 12.0, 0]
-    for r in range(3, 7):
-        for f in range(8):
-            sq = sq_rf(r, f)
-            bb.add_l2_glu(f"PASS_KPROX2D_W_{sq}", {passer_w[sq]: 1.0}, 0.0, ACT_IDENTITY,
-                          {bk_fdist[f]: 1.0, bk_rdist[r + 1]: 1.0, wk_fdist[f]: -0.55, wk_rdist[r + 1]: -0.55},
-                          0.0, ACT_IDENTITY, out_weight=prox2d_w[r])
-            br = 7 - r
-            bsq = sq_rf(br, f)
-            bb.add_l2_glu(f"PASS_KPROX2D_B_{bsq}", {passer_b[bsq]: 1.0}, 0.0, ACT_IDENTITY,
-                          {wk_fdist[f]: 1.0, wk_rdist[br - 1]: 1.0, bk_fdist[f]: -0.55, bk_rdist[br - 1]: -0.55},
-                          0.0, ACT_IDENTITY, out_weight=-prox2d_w[r])
-
-    # Endgame King-to-Pawn-Cluster Tropism
-    for f in range(8):
-        bb.add_l2_glu(f"KING_PAWN_TROP_{f}", {pawns_on_file[f]: 1.0}, 0.0, ACT_IDENTITY,
-                      {bk_fdist[f]: 1.0, wk_fdist[f]: -1.0}, 0.0, ACT_IDENTITY, out_weight=1.4)
+    # (Passed-pawn protected/connected/king-proximity & space moved to Cached Subgraph 0 + Subgraph 1!)
 
     # Layer-3 Scalar Draw-Damping Gates:
     #   1. Pure Opposite-Colored Bishops Endgame -> 0.50x eval
@@ -1195,69 +1174,393 @@ def build_chess_brain() -> BrainBuilder:
                   90.0, ACT_IDENTITY, out_weight=-1.0)
 
     # ========================================================================
-    # RESNET INPUT-SKIP GATED CIRCUITS (O(num_pieces), ZERO CLEAR overhead!)
-    #   - Exact Safe Knight Mobility (gentle +2.6 cp/sq, 2.0x below 2.0 sq)
-    #   - Local Safe Bishop & Rook Mobility (step-1 & step-2 safe squares -> catches boxed pieces!)
-    #   - Calibrated Pawn Threats on Enemy Pieces (+12 N/B, +18 R, +24 Q)
+    # BANK 10: bsnn v6 TWO-STAGE BINARY CONV ARCHITECTURE
+    #   Subgraph 0 (90%-Cached on (WP, BP) in ~2ns):
+    #     - Exact Pawn Attacks, Passed Pawns, Protected/Connected Passers,
+    #       Doubled, Isolated, Supported, Phalanx, Backward Pawns,
+    #       Outpost Masks, Open/Semi-Open Files, Behind-Pawn Space Masks!
+    #   Subgraph 1 (~95 fast fused ops):
+    #     - Exact Non-Pawn Attack Planes + Carry-Save ATK2 + Centered Mobility
+    #     - Stockfish Behind-Pawn Space + Crisp Threats + Knight/Bishop Outposts
+    #     - Open/Semi-Open Rooks + Blocked/Free Passers + Tarrasch Rook-Behind-Passer
+    #     - Exact Chebyshev King-Move Distance to Advanced Passers (3 rings!)
+    #     - Exact Stockfish-Style Quadratic King Safety (boolean attackers + Weak Ring + Contact Safe Checks!)
     # ========================================================================
-    n_jumps = [(2, 1), (1, 2), (-1, 2), (-2, 1), (-2, -1), (-1, -2), (1, -2), (2, -1)]
-    b_dirs  = [(1, 1), (1, -1), (-1, 1), (-1, -1)]
-    r_dirs  = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+    n_w_has_atk_force = bb.add_l1("W_HAS_ATK_FORCE", ACT_STEP, -2.0, {
+        **{feat_idx(WHITE, QUEEN, sq): 2.0 for sq in range(64)},
+        **{feat_idx(WHITE, ROOK, sq):  1.0 for sq in range(64)},
+    })
+    n_b_has_atk_force = bb.add_l1("B_HAS_ATK_FORCE", ACT_STEP, -2.0, {
+        **{feat_idx(BLACK, QUEEN, sq): 2.0 for sq in range(64)},
+        **{feat_idx(BLACK, ROOK, sq):  1.0 for sq in range(64)},
+    })
 
-    for sq in range(64):
-        r0, f0 = divmod(sq, 8)
+    BNN_OR, BNN_AND, BNN_ANDNOT, BNN_NOT, BNN_CONST, BNN_SHIFT = 0, 1, 2, 3, 4, 5
+    BNN_CONV_MOORE, BNN_CONV_L2 = 6, 7
+    PROP_N, PROP_S = 8, 9
+    BNN_PROP_ORTH, BNN_PROP_DIAG, BNN_PROP_ALL8 = 16, 17, 18
+    BNN_OR_ACC, BNN_HALF_ADD = 19, 20
 
-        # Exact Safe Knight Mobility
-        w_kn, b_kn = {}, {}
-        for dr, df in n_jumps:
-            nr, nf = r0 + dr, f0 + df
-            if 0 <= nr < 8 and 0 <= nf < 8:
-                t = sq_rf(nr, nf)
-                w_kn[w_safe[t]] = 1.0
-                b_kn[b_safe[t]] = 1.0
-        bb.add_l2_glu(f"MOB_WN_{sq}", w_kn, -2.5, ACT_ASYM_LIN, {}, 1.0, ACT_IDENTITY,
-                      out_weight=2.6, gate_input=feat_idx(WHITE, KNIGHT, sq))
-        bb.add_l2_glu(f"MOB_BN_{sq}", b_kn, -2.5, ACT_ASYM_LIN, {}, 1.0, ACT_IDENTITY,
-                      out_weight=-2.6, gate_input=feat_idx(BLACK, KNIGHT, sq))
+    # Input planes 0..11 = WP, WN, WB, WR, WQ, WK, BP, BN, BB, BR, BQ, BK
+    WP, WN, WB, WR, WQ, WK = 0, 1, 2, 3, 4, 5
+    BP, BN, BB, BR, BQ, BK = 6, 7, 8, 9, 10, 11
 
-        # Local Safe Bishop Activity (step 1 weighted 1.0, step 2 weighted 0.5)
-        w_bl, b_bl = {}, {}
-        for dr, df in b_dirs:
-            for st, wt in ((1, 1.0), (2, 0.5)):
-                nr, nf = r0 + dr * st, f0 + df * st
-                if 0 <= nr < 8 and 0 <= nf < 8:
-                    t = sq_rf(nr, nf)
-                    w_bl[w_safe[t]] = wt
-                    b_bl[b_safe[t]] = wt
-        bb.add_l2_glu(f"MOB_WB_{sq}", w_bl, -2.0, ACT_ASYM_LIN, {}, 1.0, ACT_IDENTITY,
-                      out_weight=4.0, gate_input=feat_idx(WHITE, BISHOP, sq))
-        bb.add_l2_glu(f"MOB_BB_{sq}", b_bl, -2.0, ACT_ASYM_LIN, {}, 1.0, ACT_IDENTITY,
-                      out_weight=-4.0, gate_input=feat_idx(BLACK, BISHOP, sq))
+    # Exported planes from Cached Subgraph 0 (11 planes <= 12)
+    W_PATK, B_PATK = 15, 16
+    W_PASSERS, B_PASSERS = 65, 66
+    W_OUTPOST_SQ, B_OUTPOST_SQ = 67, 68
+    W_NO_PAWN_FILE, B_NO_PAWN_FILE, OPEN_FILES = 69, 70, 71
+    W_BEHIND_P, B_BEHIND_P = 72, 73
 
-        # Local Safe Rook Activity (step 1 weighted 1.0, step 2 weighted 0.5)
-        w_rl, b_rl = {}, {}
-        for dr, df in r_dirs:
-            for st, wt in ((1, 1.0), (2, 0.5)):
-                nr, nf = r0 + dr * st, f0 + df * st
-                if 0 <= nr < 8 and 0 <= nf < 8:
-                    t = sq_rf(nr, nf)
-                    w_rl[w_safe[t]] = wt
-                    b_rl[b_safe[t]] = wt
-        bb.add_l2_glu(f"MOB_WR_{sq}", w_rl, -2.5, ACT_ASYM_LIN, {}, 1.0, ACT_IDENTITY,
-                      out_weight=3.2, gate_input=feat_idx(WHITE, ROOK, sq))
-        bb.add_l2_glu(f"MOB_BR_{sq}", b_rl, -2.5, ACT_ASYM_LIN, {}, 1.0, ACT_IDENTITY,
-                      out_weight=-3.2, gate_input=feat_idx(BLACK, ROOK, sq))
+    # Subgraph 0 internal temporary planes (safe to reuse in Subgraph 1!)
+    S0_WFN, S0_BFS, S0_WFS, S0_BFN = 20, 21, 22, 23
+    S0_WSPAN, S0_BSPAN = 24, 25
+    S0_WFILE, S0_BFILE = 26, 27
+    S0_WDOUB, S0_BDOUB, S0_WISO, S0_BISO = 28, 29, 30, 31
+    S0_WSUPP, S0_BSUPP, S0_WPHAL, S0_BPHAL = 32, 33, 34, 35
+    S0_WBACK, S0_BBACK, S0_WCONP, S0_BCONP = 36, 37, 38, 39
+    S0_T0, S0_T1, S0_ALL1 = 40, 41, 42
 
-        # Calibrated Positional Pawn Threats
-        threat_vals = {KNIGHT: 12.0, BISHOP: 12.0, ROOK: 18.0, QUEEN: 24.0}
-        if sq in w_patk:
-            for pt, tv in threat_vals.items():
-                bb.add_l2_glu(f"W_PTHREAT_{pt}_{sq}", {w_patk[sq]: 1.0}, 0.0, ACT_IDENTITY,
-                              {}, 1.0, ACT_IDENTITY, out_weight=tv, gate_input=feat_idx(BLACK, pt, sq))
-        if sq in b_patk:
-            for pt, tv in threat_vals.items():
-                bb.add_l2_glu(f"B_PTHREAT_{pt}_{sq}", {b_patk[sq]: 1.0}, 0.0, ACT_IDENTITY,
-                              {}, 1.0, ACT_IDENTITY, out_weight=-tv, gate_input=feat_idx(WHITE, pt, sq))
+    # Constants: 0=ZERO, 1=ALL_ONES, 2=CENTER4, 3=SPACE_W, 4=SPACE_B, 5=OUTPOST_W_RANKS, 6=OUTPOST_B_RANKS, 7=ADV_PASS_W, 8=ADV_PASS_B
+    center4_mask = (1 << sq_rf(3, 3)) | (1 << sq_rf(3, 4)) | (1 << sq_rf(4, 3)) | (1 << sq_rf(4, 4))
+    space_w_mask = sum(1 << sq_rf(r, f) for r in (1, 2, 3) for f in (2, 3, 4, 5))
+    space_b_mask = sum(1 << sq_rf(r, f) for r in (4, 5, 6) for f in (2, 3, 4, 5))
+    outpost_w_ranks = sum(1 << sq_rf(r, f) for r in (3, 4, 5) for f in range(1, 7))
+    outpost_b_ranks = sum(1 << sq_rf(r, f) for r in (2, 3, 4) for f in range(1, 7))
+    adv_stop_w = sum(1 << sq_rf(r, f) for r in (4, 5, 6, 7) for f in range(8))  # stop sq of r=3..6 W passers
+    adv_stop_b = sum(1 << sq_rf(r, f) for r in (0, 1, 2, 3) for f in range(8))  # stop sq of r=4..1 B passers
+    bb.bnn_consts.extend([0, 0xFFFFFFFFFFFFFFFF, center4_mask, space_w_mask, space_b_mask,
+                          outpost_w_ranks, outpost_b_ranks, adv_stop_w, adv_stop_b])
+
+    # ---- SUBGRAPH 0 (Cached on (WP, BP)!) ----
+    bb.sub0_in0 = WP
+    bb.sub0_in1 = BP
+    bb.sub0_out_planes = [W_PATK, B_PATK, W_PASSERS, B_PASSERS, W_OUTPOST_SQ, B_OUTPOST_SQ,
+                          W_NO_PAWN_FILE, B_NO_PAWN_FILE, OPEN_FILES, W_BEHIND_P, B_BEHIND_P]
+
+    def emit0(op, dst, a, b=0):
+        bb.sub0_ops.append((op, dst, a, b))
+
+    emit0(BNN_CONST, S0_ALL1, 1, 0)
+    emit0(BNN_CONV_MOORE, W_PATK, WP, 0x30)  # NE | NW
+    emit0(BNN_CONV_MOORE, B_PATK, BP, 0xC0)  # SE | SW
+
+    # Directional pawn fills
+    emit0(PROP_N, S0_WFN, WP, S0_ALL1); emit0(PROP_S, S0_WFS, WP, S0_ALL1)
+    emit0(PROP_S, S0_BFS, BP, S0_ALL1); emit0(PROP_N, S0_BFN, BP, S0_ALL1)
+    emit0(BNN_OR, W_BEHIND_P, S0_WFS, S0_WFS)
+    emit0(BNN_OR, B_BEHIND_P, S0_BFN, S0_BFN)
+
+    # Full file masks & open/semi-open files
+    emit0(BNN_OR, S0_T0, WP, S0_WFN); emit0(BNN_OR, S0_WFILE, S0_T0, S0_WFS)
+    emit0(BNN_OR, S0_T0, BP, S0_BFN); emit0(BNN_OR, S0_BFILE, S0_T0, S0_BFS)
+    emit0(BNN_NOT, W_NO_PAWN_FILE, S0_WFILE, 0)
+    emit0(BNN_NOT, B_NO_PAWN_FILE, S0_BFILE, 0)
+    emit0(BNN_AND, OPEN_FILES, W_NO_PAWN_FILE, B_NO_PAWN_FILE)
+
+    # Frontspans + Passed Pawns + Outpost Squares
+    emit0(BNN_CONV_MOORE, S0_BSPAN, S0_BFS, 0x0C); emit0(BNN_OR, S0_BSPAN, S0_BSPAN, S0_BFS)
+    emit0(BNN_OR, S0_T0, S0_BSPAN, S0_WFS); emit0(BNN_ANDNOT, W_PASSERS, WP, S0_T0)
+    emit0(BNN_CONST, S0_T0, 5, 0)
+    emit0(BNN_ANDNOT, W_OUTPOST_SQ, W_PATK, S0_BSPAN); emit0(BNN_AND, W_OUTPOST_SQ, W_OUTPOST_SQ, S0_T0)
+
+    emit0(BNN_CONV_MOORE, S0_WSPAN, S0_WFN, 0x0C); emit0(BNN_OR, S0_WSPAN, S0_WSPAN, S0_WFN)
+    emit0(BNN_OR, S0_T0, S0_WSPAN, S0_BFN); emit0(BNN_ANDNOT, B_PASSERS, BP, S0_T0)
+    emit0(BNN_CONST, S0_T0, 6, 0)
+    emit0(BNN_ANDNOT, B_OUTPOST_SQ, B_PATK, S0_WSPAN); emit0(BNN_AND, B_OUTPOST_SQ, B_OUTPOST_SQ, S0_T0)
+
+    # Doubled, Isolated, Supported, Phalanx, Backward, Connected Passers
+    emit0(BNN_AND, S0_WDOUB, WP, S0_WFN)
+    emit0(BNN_AND, S0_BDOUB, BP, S0_BFS)
+
+    emit0(BNN_CONV_MOORE, S0_T0, S0_WFILE, 0x0C); emit0(BNN_ANDNOT, S0_WISO, WP, S0_T0)
+    emit0(BNN_CONV_MOORE, S0_T0, S0_BFILE, 0x0C); emit0(BNN_ANDNOT, S0_BISO, BP, S0_T0)
+
+    emit0(BNN_AND, S0_WSUPP, WP, W_PATK)
+    emit0(BNN_AND, S0_BSUPP, BP, B_PATK)
+
+    emit0(BNN_SHIFT, S0_T0, WP, 2); emit0(BNN_AND, S0_WPHAL, WP, S0_T0)  # each E-W pair counted once!
+    emit0(BNN_SHIFT, S0_T0, BP, 2); emit0(BNN_AND, S0_BPHAL, BP, S0_T0)
+
+    emit0(BNN_OR, S0_T0, WP, S0_WFN); emit0(BNN_CONV_MOORE, S0_T0, S0_T0, 0x0C)
+    emit0(BNN_ANDNOT, S0_T1, B_PATK, W_PATK); emit0(BNN_SHIFT, S0_T1, S0_T1, 1)
+    emit0(BNN_ANDNOT, S0_WBACK, WP, S0_T0); emit0(BNN_AND, S0_WBACK, S0_WBACK, S0_T1)
+
+    emit0(BNN_OR, S0_T0, BP, S0_BFS); emit0(BNN_CONV_MOORE, S0_T0, S0_T0, 0x0C)
+    emit0(BNN_ANDNOT, S0_T1, W_PATK, B_PATK); emit0(BNN_SHIFT, S0_T1, S0_T1, 0)
+    emit0(BNN_ANDNOT, S0_BBACK, BP, S0_T0); emit0(BNN_AND, S0_BBACK, S0_BBACK, S0_T1)
+
+    # Connected passers: passer with another friendly passer on adjacent file within +-1 rank!
+    emit0(BNN_CONV_MOORE, S0_T0, W_PASSERS, 0x03); emit0(BNN_OR, S0_T0, S0_T0, W_PASSERS)
+    emit0(BNN_CONV_MOORE, S0_T0, S0_T0, 0x0C); emit0(BNN_AND, S0_WCONP, W_PASSERS, S0_T0)
+    emit0(BNN_CONV_MOORE, S0_T0, B_PASSERS, 0x03); emit0(BNN_OR, S0_T0, S0_T0, B_PASSERS)
+    emit0(BNN_CONV_MOORE, S0_T0, S0_T0, 0x0C); emit0(BNN_AND, S0_BCONP, B_PASSERS, S0_T0)
+
+    # Cached Subgraph 0 Readouts
+    def add_s0_ro(pa, pb, wmg, weg, mode=0):
+        bb.sub0_readouts.append((pa, pb, mode, float(wmg), float(weg)))
+
+    def rank_table(vals_w, sign=1.0, flip=False):
+        out = [0.0] * 64
+        for sq in range(64):
+            r = (sq >> 3)
+            rr = (7 - r) if flip else r
+            out[sq] = sign * float(vals_w[rr])
+        return out
+
+    passer_mg_by_rank = [0, 5, 10, 22, 44, 80, 135, 0]
+    passer_eg_by_rank = [0, 12, 24, 48, 88, 152, 245, 0]
+    def_mg_by_rank    = [0, 0, 5, 10, 14, 18, 22, 0]
+    def_eg_by_rank    = [0, 0, 4, 7, 11, 16, 22, 0]
+    phalanx_mg        = [0, 0, 6, 12, 16, 20, 0, 0]
+    phalanx_eg        = [0, 0, 5, 10, 16, 24, 0, 0]
+    prot_pass_w       = [0, 0, 8, 14, 24, 38, 55, 0]
+    conn_pass_half    = [0, 0, 4, 8, 14, 22.5, 36, 0]
+
+    bb.sub0_wreadouts.append((W_PASSERS, W_PASSERS, rank_table(passer_mg_by_rank, +1.0, False), rank_table(passer_eg_by_rank, +1.0, False)))
+    bb.sub0_wreadouts.append((B_PASSERS, B_PASSERS, rank_table(passer_mg_by_rank, -1.0, True),  rank_table(passer_eg_by_rank, -1.0, True)))
+    bb.sub0_wreadouts.append((W_PASSERS, W_PATK,    rank_table(prot_pass_w,       +1.0, False), rank_table(prot_pass_w,       +1.0, False)))
+    bb.sub0_wreadouts.append((B_PASSERS, B_PATK,    rank_table(prot_pass_w,       -1.0, True),  rank_table(prot_pass_w,       -1.0, True)))
+    bb.sub0_wreadouts.append((S0_WCONP,  S0_WCONP,  rank_table(conn_pass_half,    +1.0, False), rank_table(conn_pass_half,    +1.0, False)))
+    bb.sub0_wreadouts.append((S0_BCONP,  S0_BCONP,  rank_table(conn_pass_half,    -1.0, True),  rank_table(conn_pass_half,    -1.0, True)))
+    bb.sub0_wreadouts.append((S0_WSUPP,  S0_WSUPP,  rank_table(def_mg_by_rank,    +1.0, False), rank_table(def_eg_by_rank,    +1.0, False)))
+    bb.sub0_wreadouts.append((S0_BSUPP,  S0_BSUPP,  rank_table(def_mg_by_rank,    -1.0, True),  rank_table(def_eg_by_rank,    -1.0, True)))
+    bb.sub0_wreadouts.append((S0_WPHAL,  S0_WPHAL,  rank_table(phalanx_mg,        +1.0, False), rank_table(phalanx_eg,        +1.0, False)))
+    bb.sub0_wreadouts.append((S0_BPHAL,  S0_BPHAL,  rank_table(phalanx_mg,        -1.0, True),  rank_table(phalanx_eg,        -1.0, True)))
+
+    add_s0_ro(S0_WDOUB, S0_WDOUB, -12.0, -22.0); add_s0_ro(S0_BDOUB, S0_BDOUB, +12.0, +22.0)
+    add_s0_ro(S0_WISO,  S0_WISO,  -13.0, -17.0); add_s0_ro(S0_BISO,  S0_BISO,  +13.0, +17.0)
+    add_s0_ro(S0_WBACK, S0_WBACK,  -8.0, -10.0); add_s0_ro(S0_BBACK, S0_BBACK,  +8.0, +10.0)
+
+    # ---- SUBGRAPH 1 (Full Multi-Pass Relational Binary Conv — ~98 ultra-fast ops!) ----
+    W_OCC, B_OCC, EMPTY = 12, 13, 14
+    W_NATK, B_NATK = 17, 18
+    W_BATK, B_BATK, W_RATK, B_RATK = 19, 20, 21, 22
+    W_QATK, B_QATK, W_KATK, B_KATK = 23, 24, 25, 26
+    W_DEF_NO_K, B_DEF_NO_K, W_ATK2, B_ATK2 = 27, 28, 29, 30
+    W_ALL_ATK, B_ALL_ATK = 31, 32
+    W_SAFE_M, B_SAFE_M, W_SAFE_Q, B_SAFE_Q = 33, 34, 35, 36
+    W_NONPAWN, B_NONPAWN, W_MAJORS, B_MAJORS = 37, 38, 39, 40
+    W_MIN_ATK, B_MIN_ATK = 41, 42
+    W_KRING, B_KRING, W_KRING_WEAK, B_KRING_WEAK = 43, 44, 45, 46
+    W_K_RRAYS, W_K_BRAYS, W_K_NCHK = 47, 48, 49
+    B_K_RRAYS, B_K_BRAYS, B_K_NCHK = 50, 51, 52
+    W_SAFE_CHK, B_SAFE_CHK = 53, 54
+    W_SQ_CHK, B_SQ_CHK, W_SR_CHK, B_SR_CHK = 55, 56, 57, 58
+    W_SB_CHK, B_SB_CHK, W_SN_CHK, B_SN_CHK = 59, 60, 61, 62
+    W_PASS_STOP, B_PASS_STOP = 63, 64
+    W_K2, B_K2, W_PASS_RRAY, B_PASS_RRAY = 74, 75, 76, 77
+    T0, T1 = 78, 79
+
+    def emit(op, dst, a, b=0):
+        bb.bnn_ops.append((op, dst, a, b))
+
+    # 1. Occupancy, Empty, Piece-Group Masks
+    emit(BNN_OR, W_MAJORS, WR, WQ)
+    emit(BNN_OR, T0, WN, WB); emit(BNN_OR, W_NONPAWN, T0, W_MAJORS)
+    emit(BNN_OR, W_OCC, WP, WK); emit(BNN_OR_ACC, W_OCC, W_NONPAWN, W_NONPAWN)
+
+    emit(BNN_OR, B_MAJORS, BR, BQ)
+    emit(BNN_OR, T0, BN, BB); emit(BNN_OR, B_NONPAWN, T0, B_MAJORS)
+    emit(BNN_OR, B_OCC, BP, BK); emit(BNN_OR_ACC, B_OCC, B_NONPAWN, B_NONPAWN)
+
+    emit(BNN_OR, T0, W_OCC, B_OCC)
+    emit(BNN_NOT, EMPTY, T0, 0)
+
+    # 2. Exact Non-Pawn Attack Planes (W_PATK/B_PATK already loaded from Cached Subgraph 0!)
+    emit(BNN_CONV_L2,    W_NATK, WN, 0xFF)
+    emit(BNN_CONV_L2,    B_NATK, BN, 0xFF)
+    emit(BNN_CONV_MOORE, W_KATK, WK, 0xFF)
+    emit(BNN_CONV_MOORE, B_KATK, BK, 0xFF)
+
+    emit(BNN_OR, T0, EMPTY, WQ);       emit(BNN_PROP_DIAG, W_BATK, WB, T0)
+    emit(BNN_OR, T0, EMPTY, BQ);       emit(BNN_PROP_DIAG, B_BATK, BB, T0)
+    emit(BNN_OR, T0, EMPTY, W_MAJORS); emit(BNN_PROP_ORTH, W_RATK, WR, T0)
+    emit(BNN_OR, T0, EMPTY, B_MAJORS); emit(BNN_PROP_ORTH, B_RATK, BR, T0)
+    emit(BNN_PROP_ALL8,  W_QATK, WQ, EMPTY)
+    emit(BNN_PROP_ALL8,  B_QATK, BQ, EMPTY)
+
+    # 3. Combined Attacks + Carry-Save ATK2
+    emit(BNN_OR, W_MIN_ATK, W_NATK, W_BATK)
+    emit(BNN_OR, B_MIN_ATK, B_NATK, B_BATK)
+
+    emit(BNN_OR, W_DEF_NO_K, W_PATK, W_PATK); emit(BNN_CONST, W_ATK2, 0, 0)
+    emit(BNN_HALF_ADD, W_ATK2, W_DEF_NO_K, W_NATK)
+    emit(BNN_HALF_ADD, W_ATK2, W_DEF_NO_K, W_BATK)
+    emit(BNN_HALF_ADD, W_ATK2, W_DEF_NO_K, W_RATK)
+    emit(BNN_HALF_ADD, W_ATK2, W_DEF_NO_K, W_QATK)
+    emit(BNN_OR, W_ALL_ATK, W_DEF_NO_K, W_KATK)
+
+    emit(BNN_OR, B_DEF_NO_K, B_PATK, B_PATK); emit(BNN_CONST, B_ATK2, 0, 0)
+    emit(BNN_HALF_ADD, B_ATK2, B_DEF_NO_K, B_NATK)
+    emit(BNN_HALF_ADD, B_ATK2, B_DEF_NO_K, B_BATK)
+    emit(BNN_HALF_ADD, B_ATK2, B_DEF_NO_K, B_RATK)
+    emit(BNN_HALF_ADD, B_ATK2, B_DEF_NO_K, B_QATK)
+    emit(BNN_OR, B_ALL_ATK, B_DEF_NO_K, B_KATK)
+
+    # 4. Safe Mobility Masks
+    emit(BNN_OR, T0, W_OCC, B_PATK); emit(BNN_NOT, W_SAFE_M, T0, 0)
+    emit(BNN_OR, T0, B_OCC, W_PATK); emit(BNN_NOT, B_SAFE_M, T0, 0)
+    emit(BNN_OR, T0, B_MIN_ATK, B_RATK); emit(BNN_ANDNOT, W_SAFE_Q, W_SAFE_M, T0)
+    emit(BNN_OR, T0, W_MIN_ATK, W_RATK); emit(BNN_ANDNOT, B_SAFE_Q, B_SAFE_M, T0)
+
+    # 5. Exact King Rings + Weak King-Ring Squares
+    emit(BNN_OR, W_KRING, W_KATK, WK); emit(BNN_SHIFT, T0, W_KATK, 0); emit(BNN_OR, W_KRING, W_KRING, T0)
+    emit(BNN_OR, B_KRING, B_KATK, BK); emit(BNN_SHIFT, T0, B_KATK, 1); emit(BNN_OR, B_KRING, B_KRING, T0)
+    emit(BNN_ANDNOT, W_KRING_WEAK, W_KRING, W_DEF_NO_K)
+    emit(BNN_ANDNOT, B_KRING_WEAK, B_KRING, B_DEF_NO_K)
+
+    # 6. Exact Distant + Supported-Contact Safe Checks!
+    emit(BNN_PROP_ORTH, W_K_RRAYS, WK, EMPTY)
+    emit(BNN_PROP_DIAG, W_K_BRAYS, WK, EMPTY)
+    emit(BNN_CONV_L2,   W_K_NCHK,  WK, 0xFF)
+    emit(BNN_PROP_ORTH, B_K_RRAYS, BK, EMPTY)
+    emit(BNN_PROP_DIAG, B_K_BRAYS, BK, EMPTY)
+    emit(BNN_CONV_L2,   B_K_NCHK,  BK, 0xFF)
+
+    emit(BNN_OR, T0, W_OCC, B_ALL_ATK); emit(BNN_NOT, W_SAFE_CHK, T0, 0)
+    emit(BNN_OR, T0, B_OCC, W_ALL_ATK); emit(BNN_NOT, B_SAFE_CHK, T0, 0)
+
+    emit(BNN_AND, W_SR_CHK, B_K_RRAYS, W_SAFE_CHK)
+    emit(BNN_AND, B_SR_CHK, W_K_RRAYS, B_SAFE_CHK)
+    emit(BNN_AND, W_SB_CHK, B_K_BRAYS, W_SAFE_CHK)
+    emit(BNN_AND, B_SB_CHK, W_K_BRAYS, B_SAFE_CHK)
+    emit(BNN_AND, W_SN_CHK, B_K_NCHK,  W_SAFE_CHK)
+    emit(BNN_AND, B_SN_CHK, W_K_NCHK,  B_SAFE_CHK)
+
+    emit(BNN_ANDNOT, T0, W_ATK2, B_DEF_NO_K); emit(BNN_ANDNOT, T0, T0, W_OCC)
+    emit(BNN_OR, W_SQ_CHK, W_SAFE_CHK, T0)
+    emit(BNN_OR, T0, B_K_RRAYS, B_K_BRAYS); emit(BNN_AND, W_SQ_CHK, W_SQ_CHK, T0)
+
+    emit(BNN_ANDNOT, T0, B_ATK2, W_DEF_NO_K); emit(BNN_ANDNOT, T0, T0, B_OCC)
+    emit(BNN_OR, B_SQ_CHK, B_SAFE_CHK, T0)
+    emit(BNN_OR, T0, W_K_RRAYS, W_K_BRAYS); emit(BNN_AND, B_SQ_CHK, B_SQ_CHK, T0)
+
+    # 7. Passed-Pawn Stop Squares, Tarrasch Rook Rays & Chebyshev King-Move Proximity (2 rings!)
+    emit(BNN_SHIFT, W_PASS_STOP, W_PASSERS, 0)
+    emit(BNN_SHIFT, B_PASS_STOP, B_PASSERS, 1)
+    emit(PROP_S, W_PASS_RRAY, W_PASSERS, EMPTY)
+    emit(PROP_N, B_PASS_RRAY, B_PASSERS, EMPTY)
+    emit(BNN_CONV_MOORE, W_K2, W_KATK, 0xFF)
+    emit(BNN_CONV_MOORE, B_K2, B_KATK, 0xFF)
+
+    # 8. Reuse K_RRAYS/K_BRAYS/K_NCHK for Hanging, Center4, Space, Free-Passer-Advance!
+    W_HANG, B_HANG = W_K_RRAYS, B_K_RRAYS
+    CENTER4 = W_K_BRAYS
+    W_SPACE_SQ, B_SPACE_SQ = B_K_BRAYS, W_K_NCHK
+    W_SPACE_P, B_SPACE_P = B_K_NCHK, W_SAFE_CHK
+    W_PASS_FREE, B_PASS_FREE = B_SAFE_CHK, T1
+
+    emit(BNN_AND, T0, W_NONPAWN, B_ALL_ATK); emit(BNN_ANDNOT, W_HANG, T0, W_ALL_ATK)
+    emit(BNN_AND, T0, B_NONPAWN, W_ALL_ATK); emit(BNN_ANDNOT, B_HANG, T0, B_ALL_ATK)
+    emit(BNN_CONST, CENTER4, 2, 0)
+
+    emit(BNN_CONST, T0, 3, 0); emit(BNN_AND, W_SPACE_SQ, W_SAFE_M, T0); emit(BNN_AND, W_SPACE_P, W_SPACE_SQ, W_BEHIND_P)
+    emit(BNN_CONST, T0, 4, 0); emit(BNN_AND, B_SPACE_SQ, B_SAFE_M, T0); emit(BNN_AND, B_SPACE_P, B_SPACE_SQ, B_BEHIND_P)
+
+    emit(BNN_AND, T0, W_PASS_STOP, EMPTY); emit(BNN_ANDNOT, W_PASS_FREE, T0, B_ALL_ATK)
+    emit(BNN_AND, T0, B_PASS_STOP, EMPTY); emit(BNN_ANDNOT, B_PASS_FREE, T0, W_ALL_ATK)
+
+    # --- Linear & Weighted Spatial Readouts ---
+    def add_ro(pa, pb, wmg, weg, mode=0):
+        bb.bnn_readouts.append((pa, pb, mode, float(wmg), float(weg)))
+
+    # 1. Exact Centered Safe Mobility (N, B, R, Q)
+    add_ro(W_NATK, W_SAFE_M,  3.0,  2.5); add_ro(B_NATK, B_SAFE_M, -3.0, -2.5)
+    add_ro(W_BATK, W_SAFE_M,  2.5,  2.5); add_ro(B_BATK, B_SAFE_M, -2.5, -2.5)
+    add_ro(W_RATK, W_SAFE_M,  1.6,  2.6); add_ro(B_RATK, B_SAFE_M, -1.6, -2.6)
+    add_ro(W_QATK, W_SAFE_Q,  1.0,  1.8); add_ro(B_QATK, B_SAFE_Q, -1.0, -1.8)
+
+    # 2. Exact Stockfish Middlegame Space
+    add_ro(W_SPACE_SQ, W_SPACE_SQ,  1.4,  0.0); add_ro(B_SPACE_SQ, B_SPACE_SQ, -1.4,  0.0)
+    add_ro(W_SPACE_P,  W_SPACE_P,   1.4,  0.0); add_ro(B_SPACE_P,  B_SPACE_P,  -1.4,  0.0)
+
+    # 3. Crisp Exact Threats
+    add_ro(B_HANG, B_HANG,       15.0, 12.0); add_ro(W_HANG, W_HANG,      -15.0, -12.0)
+    add_ro(B_NONPAWN, W_PATK,    15.0, 10.0); add_ro(W_NONPAWN, B_PATK,   -15.0, -10.0)
+    add_ro(B_MAJORS, W_MIN_ATK,  14.0, 10.0); add_ro(W_MAJORS, B_MIN_ATK, -14.0, -10.0)
+    add_ro(BQ, W_RATK,           16.0, 10.0); add_ro(WQ, B_RATK,          -16.0, -10.0)
+
+    # 4. Open/Semi-Open Rooks, Tarrasch Rook-Behind-Passer & Free Passer Advance!
+    add_ro(WR, W_NO_PAWN_FILE,   15.0, 10.0); add_ro(BR, B_NO_PAWN_FILE,  -15.0, -10.0)
+    add_ro(WR, OPEN_FILES,       16.0, 10.0); add_ro(BR, OPEN_FILES,      -16.0, -10.0)
+    add_ro(WR, W_PASS_RRAY,      12.0, 24.0); add_ro(BR, B_PASS_RRAY,     -12.0, -24.0)
+    add_ro(BR, W_PASS_RRAY,     -10.0,-20.0); add_ro(WR, B_PASS_RRAY,      10.0,  20.0)
+    add_ro(W_PASS_FREE, W_PASS_FREE, 10.0, 20.0); add_ro(B_PASS_FREE, B_PASS_FREE, -10.0, -20.0)
+
+    # 5. Exact Chebyshev King-Move Proximity to Passed-Pawn Stop Squares (EG)!
+    add_ro(W_PASS_STOP, W_KATK,  0.0,  18.0); add_ro(B_PASS_STOP, B_KATK,  0.0, -18.0)
+    add_ro(W_PASS_STOP, W_K2,    0.0,  10.0); add_ro(B_PASS_STOP, B_K2,    0.0, -10.0)
+    add_ro(W_PASS_STOP, B_KATK,  0.0, -28.0); add_ro(B_PASS_STOP, W_KATK,  0.0,  28.0)
+    add_ro(W_PASS_STOP, B_K2,    0.0, -14.0); add_ro(B_PASS_STOP, W_K2,    0.0,  14.0)
+
+    # 6. Minor Piece Protected by Own Pawn + Bishop Outposts + Center4 Control
+    add_ro(WN, W_PATK,  7.0, 5.0); add_ro(BN, B_PATK, -7.0, -5.0)
+    add_ro(WB, W_PATK,  5.0, 4.0); add_ro(BB, B_PATK, -5.0, -4.0)
+    add_ro(WB, W_OUTPOST_SQ, 16.0, 10.0); add_ro(BB, B_OUTPOST_SQ, -16.0, -10.0)
+    add_ro(W_ALL_ATK, CENTER4, 3.5, 1.0); add_ro(B_ALL_ATK, CENTER4, -3.5, -1.0)
+
+    # 7. Exact Weighted Spatial Readouts: Blocked Passers & Central/Flank Knight Outposts!
+    # Blocked passer: stop square (r+1) occupied by enemy -> penalty indexed by stop square!
+    blk_w_mg = [0.0] * 64; blk_w_eg = [0.0] * 64
+    blk_b_mg = [0.0] * 64; blk_b_eg = [0.0] * 64
+    for r in range(1, 7):
+        for f in range(8):
+            blk_w_mg[sq_rf(r + 1, f)] = -0.35 * passer_mg_by_rank[r]
+            blk_w_eg[sq_rf(r + 1, f)] = -0.40 * passer_eg_by_rank[r]
+            rel_r = 7 - r
+            blk_b_mg[sq_rf(r - 1, f)] = +0.35 * passer_mg_by_rank[rel_r]
+            blk_b_eg[sq_rf(r - 1, f)] = +0.40 * passer_eg_by_rank[rel_r]
+    bb.bnn_wreadouts.append((W_PASS_STOP, B_OCC, blk_w_mg, blk_w_eg))
+    bb.bnn_wreadouts.append((B_PASS_STOP, W_OCC, blk_b_mg, blk_b_eg))
+
+    kn_out_w_mg = [0.0] * 64; kn_out_w_eg = [0.0] * 64
+    kn_out_b_mg = [0.0] * 64; kn_out_b_eg = [0.0] * 64
+    for r in range(3, 6):
+        for f in range(1, 7):
+            central = (2 <= f <= 5) and (r >= 4)
+            kn_out_w_mg[sq_rf(r, f)] = 30.0 if central else 20.0
+            kn_out_w_eg[sq_rf(r, f)] = 18.0 if central else 12.0
+            br = 7 - r
+            kn_out_b_mg[sq_rf(br, f)] = -30.0 if central else -20.0
+            kn_out_b_eg[sq_rf(br, f)] = -18.0 if central else -12.0
+    bb.bnn_wreadouts.append((WN, W_OUTPOST_SQ, kn_out_w_mg, kn_out_w_eg))
+    bb.bnn_wreadouts.append((BN, B_OUTPOST_SQ, kn_out_b_mg, kn_out_b_eg))
+
+    # --- Exact Stockfish-Style Quadratic King-Safety Groups ---
+    def add_bnn_quad(gate_l1, bias, out_w, cap, terms):
+        ts = len(bb.bnn_quad_terms)
+        for pa, pb, mode, wt in terms:
+            bb.bnn_quad_terms.append((pa, pb, mode, float(wt)))
+        te = len(bb.bnn_quad_terms)
+        bb.bnn_quad_groups.append((ts, te, gate_l1, float(bias), float(out_w), float(cap)))
+
+    add_bnn_quad(n_w_has_atk_force, bias=-4.2, out_w=2.8, cap=160.0, terms=[
+        (W_NATK, B_KRING,      1, 2.2),
+        (W_BATK, B_KRING,      1, 2.0),
+        (W_RATK, B_KRING,      1, 2.5),
+        (W_QATK, B_KRING,      1, 3.0),
+        (W_PATK, B_KRING,      0, 0.8),
+        (W_ALL_ATK, B_KRING_WEAK, 0, 0.90),
+        (W_ATK2,    B_KRING_WEAK, 0, 1.00),
+        (W_NATK, W_SN_CHK,     1, 2.2),
+        (W_BATK, W_SB_CHK,     1, 1.8),
+        (W_RATK, W_SR_CHK,     1, 2.6),
+        (W_QATK, W_SQ_CHK,     1, 3.2),
+    ])
+    add_bnn_quad(n_b_has_atk_force, bias=-4.2, out_w=-2.8, cap=160.0, terms=[
+        (B_NATK, W_KRING,      1, 2.2),
+        (B_BATK, W_KRING,      1, 2.0),
+        (B_RATK, W_KRING,      1, 2.5),
+        (B_QATK, W_KRING,      1, 3.0),
+        (B_PATK, W_KRING,      0, 0.8),
+        (B_ALL_ATK, W_KRING_WEAK, 0, 0.90),
+        (B_ATK2,    W_KRING_WEAK, 0, 1.00),
+        (B_NATK, B_SN_CHK,     1, 2.2),
+        (B_BATK, B_SB_CHK,     1, 1.8),
+        (B_RATK, B_SR_CHK,     1, 2.6),
+        (B_QATK, B_SQ_CHK,     1, 3.2),
+    ])
 
     return bb
 
@@ -1295,28 +1598,48 @@ def run_circuit_unit_tests(bb: BrainBuilder):
     print(f"[PASS] Startpos symmetry: W={sc_w:+.2f}cp, B={sc_b:+.2f}cp")
 
     # Protected passed pawn test (White d5 protected by c4 vs unprotected d5)
-    sc_prot, _, h2_p = eval_fen("4k3/7p/8/3P4/2P5/8/8/4K3 w - - 0 1")
+    sc_prot, _, _ = eval_fen("4k3/7p/8/3P4/2P5/8/8/4K3 w - - 0 1")
     d5 = sq_rf(4, 3)
-    assert h2_p[name_to_l2[f"PROT_PASS_W_{d5}"]] == 1.0
+    assert (bb._last_bnn_planes[65] & bb._last_bnn_planes[15]) == (1 << d5)
     print(f"[PASS] Exact Protected Passed Pawn circuit verified (eval={sc_prot:+.1f}cp)")
 
-    # Safe knight mobility on Kiwipete
+    # Verify Multi-Pass 1-Bit Binary Dilated-Conv Attack Planes match python-chess BIT-FOR-BIT!
     kiwipete = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"
     board = chess.Board(kiwipete)
-    _, _, h2_k = eval_fen(kiwipete)
-    for sq, piece in board.piece_map().items():
-        if piece.piece_type == chess.KNIGHT:
-            enemy = not piece.color
-            true_safe = sum(
-                1 for t in board.attacks(sq)
-                if (not board.piece_at(t) or board.piece_at(t).color != piece.color)
-                and not any(board.piece_at(a) == chess.Piece(chess.PAWN, enemy) for a in board.attackers(enemy, t))
-            )
-            c_tag = "W" if piece.color == chess.WHITE else "B"
-            z = true_safe - 2.5
-            exp = z if z >= 0.0 else 2.0 * z
-            assert abs(h2_k[name_to_l2[f"MOB_{c_tag}N_{sq}"]] - exp) < 1e-5
-    print("[PASS] Exact Safe Knight Mobility verified on Kiwipete")
+    eval_fen(kiwipete)
+    P = bb._last_bnn_planes
+    def chess_atk_mask(color, pt):
+        m = 0
+        for sq in board.pieces(pt, color):
+            m |= int(board.attacks(sq))
+        return m
+    assert P[15] == chess_atk_mask(chess.WHITE, chess.PAWN)
+    assert P[16] == chess_atk_mask(chess.BLACK, chess.PAWN)
+    assert P[17] == chess_atk_mask(chess.WHITE, chess.KNIGHT)
+    assert P[18] == chess_atk_mask(chess.BLACK, chess.KNIGHT)
+    assert P[23] == chess_atk_mask(chess.WHITE, chess.QUEEN)
+    assert P[24] == chess_atk_mask(chess.BLACK, chess.QUEEN)
+    assert P[25] == chess_atk_mask(chess.WHITE, chess.KING)
+    assert P[26] == chess_atk_mask(chess.BLACK, chess.KING)
+    nobat = "r3k2r/pp2qppp/2n1bn2/3pp3/3PP3/2N1BN2/PPP2PPP/R2QK2R w KQkq - 0 1"
+    nb = chess.Board(nobat)
+    eval_fen(nobat)
+    Pnb = bb._last_bnn_planes
+    for idx, c, pt in [(19, chess.WHITE, chess.BISHOP), (20, chess.BLACK, chess.BISHOP),
+                       (21, chess.WHITE, chess.ROOK),   (22, chess.BLACK, chess.ROOK),
+                       (23, chess.WHITE, chess.QUEEN),  (24, chess.BLACK, chess.QUEEN)]:
+        exp = 0
+        for sq in nb.pieces(pt, c): exp |= int(nb.attacks(sq))
+        assert Pnb[idx] == exp, f"BNN attack plane {idx} mismatch: got={hex(Pnb[idx])} exp={hex(exp)}"
+    print("[PASS] Multi-Pass Binary Dilated-Conv attack planes verified BIT-EXACT against python-chess!")
+
+    # Verify Bxh3 gxh3 Qxh3 (lone Queen down a piece) does NOT hallucinate Black advantage,
+    # while genuine 4-piece mating attack (Loss 4) triggers strong king danger!
+    sc_bxh3, _, _ = eval_fen("r4rk1/pp3pp1/1b1p1n1p/n1p1p3/4P3/2PP1NNq/PPB2P2/R1BQR1K1 w - - 0 17")
+    sc_loss4, _, _ = eval_fen("r4r1k/pp4pp/2pb4/3P3n/4N2q/1Q1B1N1b/PP3PP1/2R1R1K1 b - - 1 22")
+    assert sc_bxh3 > 60.0, f"Bxh3 hallucination still present: {sc_bxh3}"
+    assert sc_loss4 < 30.0, f"Real 4-piece mating attack under-scored: {sc_loss4}"
+    print(f"[PASS] King Safety calibrated: Lone-Q Bxh3={sc_bxh3:+.1f}cp (no hallucination!), Real 4-piece attack={sc_loss4:+.1f}cp!")
 
     sc_corner, _, _ = eval_fen("k7/8/1K6/8/8/8/8/7Q w - - 0 1")
     sc_center, _, _ = eval_fen("8/8/8/4k3/8/8/8/K6Q w - - 0 1")

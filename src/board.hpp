@@ -1102,6 +1102,22 @@ public:
         int cp = static_cast<int>(std::lround(white_cp));
         return (side == WHITE) ? cp : -cp;
     }
+
+    // Two-Stage Cascaded Early-Exit NN Eval: runs ~4ns Stage-1 head first;
+    // sets used_fast=true on early exit so caller never caches coarse eval in TT!
+    inline int evaluate_stm_lazy(int alpha, int beta, int margin, bool& used_fast) const {
+        if (nn->net->has_fast_head) {
+            float fast_w = nn->forward_fast();
+            int fast_cp = static_cast<int>(std::lround(fast_w));
+            int fast_stm = (side == WHITE) ? fast_cp : -fast_cp;
+            if (fast_stm - margin >= beta || fast_stm + margin <= alpha) {
+                used_fast = true;
+                return fast_stm;
+            }
+        }
+        used_fast = false;
+        return evaluate_stm();
+    }
 };
 
 } // namespace chess

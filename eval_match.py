@@ -124,7 +124,8 @@ def _run_pair(task):
             else:
                 score = "W" if res_str == "0-1" else ("L" if res_str == "1-0" else "D")
 
-            results.append((pair_idx, brain_is_white, score, res_str, board.ply(), term))
+            uci_moves = " ".join(m.uci() for m in board.move_stack)
+            results.append((pair_idx, brain_is_white, score, res_str, board.ply(), term, fen, uci_moves))
     finally:
         brain.quit()
         sf.quit()
@@ -148,6 +149,7 @@ def main():
     ap.add_argument("--threads", type=int, default=1, help="Threads for BrainSurgeryNN")
     ap.add_argument("--sf-threads", type=int, default=1, help="Threads for Stockfish")
     ap.add_argument("--hash", type=int, default=64, help="Hash MB for BrainSurgeryNN")
+    ap.add_argument("--save-losses", default="", help="Optional path to save lost games (FEN + UCI moves)")
     args = ap.parse_args()
 
     sf_path = args.stockfish
@@ -165,16 +167,18 @@ def main():
     ]
 
     wins = draws = losses = 0
+    loss_records = []
     t_start = time.perf_counter()
 
     with ProcessPoolExecutor(max_workers=args.workers) as ex:
         futs = [ex.submit(_run_pair, t) for t in tasks]
         for fut in as_completed(futs):
-            for pair_idx, brain_w, score, res_str, plies, term in fut.result():
+            for pair_idx, brain_w, score, res_str, plies, term, fen, uci_moves in fut.result():
                 if score == "W":
                     wins += 1
                 elif score == "L":
                     losses += 1
+                    loss_records.append((pair_idx, brain_w, res_str, plies, fen, uci_moves))
                 else:
                     draws += 1
                 gnum = wins + draws + losses
@@ -182,6 +186,12 @@ def main():
                 print(f"  Game {gnum:2d}/{total_games} (Pair {pair_idx:2d}, Brain={ctag}): "
                       f"{score} ({res_str}, {plies:3d} plies, {term}) | Cum: +{wins} ={draws} -{losses}",
                       flush=True)
+
+    if args.save_losses and loss_records:
+        with open(args.save_losses, "w") as lf:
+            for pair_idx, brain_w, res_str, plies, fen, uci_moves in loss_records:
+                lf.write(f"PAIR={pair_idx} BRAIN={'W' if brain_w else 'B'} RES={res_str} PLIES={plies}\n")
+                lf.write(f"FEN={fen}\nMOVES={uci_moves}\n\n")
 
     dt = time.perf_counter() - t_start
     pts = wins + 0.5 * draws

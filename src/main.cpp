@@ -112,8 +112,12 @@ int main(int argc, char** argv) {
     if (!std::filesystem::exists(weights_path)) {
         weights_path = "brain.bsnn";
     }
-    if (argc >= 3 && std::string(argv[1]) == "--weights") {
-        weights_path = argv[2];
+    bool do_perft = false, do_bench = false;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--weights" && i + 1 < argc) { weights_path = argv[++i]; }
+        else if (a == "--perft") do_perft = true;
+        else if (a == "--bench") do_bench = true;
     }
 
     bsnn::NetworkWeights weights;
@@ -122,11 +126,11 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (argc >= 2 && std::string(argv[1]) == "--perft") {
+    if (do_perft) {
         run_perft_suite(weights);
         return 0;
     }
-    if (argc >= 2 && std::string(argv[1]) == "--bench") {
+    if (do_bench) {
         run_bench(weights);
         return 0;
     }
@@ -146,10 +150,30 @@ int main(int argc, char** argv) {
         if (cmd.empty()) continue;
 
         if (cmd == "uci") {
-            std::cout << "id name BrainSurgeryNN 7.0\n";
+            std::cout << "id name Penfield 13.0 (Zero Backprop NN)\n";
             std::cout << "id author Hand-Wired Weights (Zero Backprop)\n";
             std::cout << "option name Hash type spin default 64 min 1 max 1024\n";
             std::cout << "option name Threads type spin default 1 min 1 max 16\n";
+            std::cout << "option name lmr_base type spin default 68 min 20 max 200\n";
+            std::cout << "option name lmr_div type spin default 205 min 80 max 350\n";
+            std::cout << "option name lmr_cut type spin default 1024 min 0 max 3072\n";
+            std::cout << "option name lmr_hist_div type spin default 12 min 3 max 32\n";
+            std::cout << "option name rfp_mult type spin default 62 min 20 max 140\n";
+            std::cout << "option name rfp_imp type spin default 18 min 0 max 60\n";
+            std::cout << "option name razor_mult type spin default 190 min 80 max 450\n";
+            std::cout << "option name nmp_base type spin default 3 min 2 max 6\n";
+            std::cout << "option name nmp_div type spin default 3 min 2 max 8\n";
+            std::cout << "option name nmp_eval_div type spin default 140 min 50 max 350\n";
+            std::cout << "option name fp_mult type spin default 72 min 20 max 160\n";
+            std::cout << "option name fp_base type spin default 85 min 0 max 250\n";
+            std::cout << "option name see_q_mult type spin default 22 min 5 max 60\n";
+            std::cout << "option name probcut_margin type spin default 165 min 60 max 350\n";
+            std::cout << "option name qs_futility type spin default 115 min 30 max 300\n";
+            std::cout << "option name qs_delta type spin default 140 min 50 max 350\n";
+            std::cout << "option name lazy_qs type spin default 420 min 120 max 800\n";
+            std::cout << "option name lazy_nm type spin default 450 min 120 max 800\n";
+            std::cout << "option name corr_scale type spin default 256 min 80 max 512\n";
+            std::cout << "option name asp_delta type spin default 14 min 6 max 40\n";
             std::cout << "uciok" << std::endl;
         } else if (cmd == "isready") {
             std::cout << "readyok" << std::endl;
@@ -165,6 +189,28 @@ int main(int argc, char** argv) {
             } else if (name == "Threads" && !val.empty()) {
                 int nt = std::clamp(std::stoi(val), 1, 16);
                 searcher.set_threads(nt);
+            } else if (!val.empty()) {
+                int v = std::stoi(val);
+                if (name == "lmr_base")        { searcher.sp.lmr_base = v; searcher.rebuild_lmr(); }
+                else if (name == "lmr_div")    { searcher.sp.lmr_div = v; searcher.rebuild_lmr(); }
+                else if (name == "lmr_cut")    searcher.sp.lmr_cut = v;
+                else if (name == "lmr_hist_div") searcher.sp.lmr_hist_div = v;
+                else if (name == "rfp_mult")   searcher.sp.rfp_mult = v;
+                else if (name == "rfp_imp")    searcher.sp.rfp_imp = v;
+                else if (name == "razor_mult") searcher.sp.razor_mult = v;
+                else if (name == "nmp_base")   searcher.sp.nmp_base = v;
+                else if (name == "nmp_div")    searcher.sp.nmp_div = v;
+                else if (name == "nmp_eval_div") searcher.sp.nmp_eval_div = v;
+                else if (name == "fp_mult")    searcher.sp.fp_mult = v;
+                else if (name == "fp_base")    searcher.sp.fp_base = v;
+                else if (name == "see_q_mult") searcher.sp.see_q_mult = v;
+                else if (name == "probcut_margin") searcher.sp.probcut_margin = v;
+                else if (name == "qs_futility") searcher.sp.qs_futility = v;
+                else if (name == "qs_delta")   searcher.sp.qs_delta = v;
+                else if (name == "lazy_qs")    searcher.sp.lazy_qs = v;
+                else if (name == "lazy_nm")    searcher.sp.lazy_nm = v;
+                else if (name == "corr_scale") searcher.sp.corr_scale = v;
+                else if (name == "asp_delta")  searcher.sp.asp_delta = v;
             }
         } else if (cmd == "ucinewgame") {
             searcher.tt.clear();
@@ -211,16 +257,17 @@ int main(int argc, char** argv) {
             }
 
             if (movetime > 0) {
-                lim.soft_ms = movetime;
-                lim.hard_ms = movetime;
+                int64_t safe_mt = std::max<int64_t>(5, movetime - 15);
+                lim.soft_ms = safe_mt;
+                lim.hard_ms = safe_mt;
             } else if (!lim.infinite && (wtime > 0 || btime > 0)) {
                 int64_t rem = (board.side == WHITE) ? wtime : btime;
                 int64_t inc = (board.side == WHITE) ? winc  : binc;
-                int64_t div = (movestogo > 0) ? (movestogo + 2) : 28;
+                int64_t div = (movestogo > 0) ? (movestogo + 2) : 24;
                 int64_t target = rem / div + (inc * 3) / 4;
-                int64_t max_safe = std::max<int64_t>(10, rem / 4 - 20);
-                lim.soft_ms = std::clamp<int64_t>(target, 10, max_safe);
-                lim.hard_ms = std::clamp<int64_t>(target * 3, 20, std::max<int64_t>(20, rem / 2 - 20));
+                int64_t max_safe = std::max<int64_t>(8, rem / 3 - 25);
+                lim.soft_ms = std::clamp<int64_t>(target, 8, max_safe);
+                lim.hard_ms = std::clamp<int64_t>(target * 3, 12, std::max<int64_t>(12, rem / 2 - 30));
             } else if (!lim.infinite && lim.max_depth == 64 && lim.max_nodes == 0) {
                 lim.max_depth = 10;
             }

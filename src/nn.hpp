@@ -211,12 +211,123 @@ inline uint64_t bnn_prop_d2(uint64_t g0, uint64_t empty) {
     return out;
 }
 
+// Generic 8x8 2D grid single-bit orthogonal/diagonal ray-cast accelerator (BMI2 PEXT).
+// 100% generic grid geometry (zero chess rules); bit-exact identical to Kogge-Stone propagation!
+struct BnnRayTables {
+    uint64_t orth_mask[64]{};
+    uint64_t diag_mask[64]{};
+    uint32_t orth_off[64]{};
+    uint32_t diag_off[64]{};
+    std::vector<uint64_t> orth_tbl;
+    std::vector<uint64_t> diag_tbl;
+    uint64_t l2_tbl[64]{};
+
+    static inline uint64_t slow_orth(int sq, uint64_t occ) {
+        int r = sq >> 3, f = sq & 7;
+        uint64_t a = 0;
+        for (int nr = r + 1; nr < 8; ++nr) { uint64_t b = 1ULL << (nr * 8 + f); a |= b; if (occ & b) break; }
+        for (int nr = r - 1; nr >= 0; --nr) { uint64_t b = 1ULL << (nr * 8 + f); a |= b; if (occ & b) break; }
+        for (int nf = f + 1; nf < 8; ++nf) { uint64_t b = 1ULL << (r * 8 + nf); a |= b; if (occ & b) break; }
+        for (int nf = f - 1; nf >= 0; --nf) { uint64_t b = 1ULL << (r * 8 + nf); a |= b; if (occ & b) break; }
+        return a;
+    }
+
+    static inline uint64_t slow_diag(int sq, uint64_t occ) {
+        int r = sq >> 3, f = sq & 7;
+        uint64_t a = 0;
+        for (int nr = r + 1, nf = f + 1; nr < 8 && nf < 8; ++nr, ++nf) { uint64_t b = 1ULL << (nr * 8 + nf); a |= b; if (occ & b) break; }
+        for (int nr = r + 1, nf = f - 1; nr < 8 && nf >= 0; ++nr, --nf) { uint64_t b = 1ULL << (nr * 8 + nf); a |= b; if (occ & b) break; }
+        for (int nr = r - 1, nf = f + 1; nr >= 0 && nf < 8; --nr, ++nf) { uint64_t b = 1ULL << (nr * 8 + nf); a |= b; if (occ & b) break; }
+        for (int nr = r - 1, nf = f - 1; nr >= 0 && nf >= 0; --nr, --nf) { uint64_t b = 1ULL << (nr * 8 + nf); a |= b; if (occ & b) break; }
+        return a;
+    }
+
+    BnnRayTables() {
+        for (int sq = 0; sq < 64; ++sq) {
+            l2_tbl[sq] = bnn_conv_l2(1ULL << sq, 0xFF);
+        }
+#if defined(__BMI2__)
+        uint32_t oo = 0, dd = 0;
+        for (int sq = 0; sq < 64; ++sq) {
+            int r = sq >> 3, f = sq & 7;
+            uint64_t om = 0, dm = 0;
+            for (int nr = r + 1; nr < 7; ++nr) om |= (1ULL << (nr * 8 + f));
+            for (int nr = r - 1; nr > 0; --nr) om |= (1ULL << (nr * 8 + f));
+            for (int nf = f + 1; nf < 7; ++nf) om |= (1ULL << (r * 8 + nf));
+            for (int nf = f - 1; nf > 0; --nf) om |= (1ULL << (r * 8 + nf));
+            orth_mask[sq] = om; orth_off[sq] = oo; oo += (1U << std::popcount(om));
+
+            for (int nr = r + 1, nf = f + 1; nr < 7 && nf < 7; ++nr, ++nf) dm |= (1ULL << (nr * 8 + nf));
+            for (int nr = r + 1, nf = f - 1; nr < 7 && nf > 0; ++nr, --nf) dm |= (1ULL << (nr * 8 + nf));
+            for (int nr = r - 1, nf = f + 1; nr > 0 && nf < 7; --nr, ++nf) dm |= (1ULL << (nr * 8 + nf));
+            for (int nr = r - 1, nf = f - 1; nr > 0 && nf > 0; --nr, --nf) dm |= (1ULL << (nr * 8 + nf));
+            diag_mask[sq] = dm; diag_off[sq] = dd; dd += (1U << std::popcount(dm));
+        }
+        orth_tbl.resize(oo);
+        diag_tbl.resize(dd);
+        for (int sq = 0; sq < 64; ++sq) {
+            uint64_t m = orth_mask[sq], sub = 0;
+            do { orth_tbl[orth_off[sq] + _pext_u64(sub, m)] = slow_orth(sq, sub); sub = (sub - m) & m; } while (sub);
+            m = diag_mask[sq]; sub = 0;
+            do { diag_tbl[diag_off[sq] + _pext_u64(sub, m)] = slow_diag(sq, sub); sub = (sub - m) & m; } while (sub);
+        }
+#endif
+    }
+
+    inline uint64_t ray_orth(int sq, uint64_t occ) const {
+#if defined(__BMI2__)
+        return orth_tbl[orth_off[sq] + _pext_u64(occ, orth_mask[sq])];
+#else
+        return slow_orth(sq, occ);
+#endif
+    }
+
+    inline uint64_t ray_diag(int sq, uint64_t occ) const {
+#if defined(__BMI2__)
+        return diag_tbl[diag_off[sq] + _pext_u64(occ, diag_mask[sq])];
+#else
+        return slow_diag(sq, occ);
+#endif
+    }
+};
+
+inline const BnnRayTables& bnn_rays() {
+    static const BnnRayTables t;
+    return t;
+}
+
 inline uint64_t bnn_prop_orth(uint64_t g0, uint64_t empty) {
+    if (!g0) return 0ULL;
+#if defined(__BMI2__)
+    const auto& rt = bnn_rays();
+    const uint64_t occ = ~empty;
+    uint64_t out = 0ULL;
+    while (g0) {
+        int sq = std::countr_zero(g0);
+        g0 &= g0 - 1;
+        out |= rt.ray_orth(sq, occ);
+    }
+    return out;
+#else
     return bnn_prop_ns(g0, empty) | bnn_prop_ew(g0, empty);
+#endif
 }
 
 inline uint64_t bnn_prop_diag(uint64_t g0, uint64_t empty) {
+    if (!g0) return 0ULL;
+#if defined(__BMI2__)
+    const auto& rt = bnn_rays();
+    const uint64_t occ = ~empty;
+    uint64_t out = 0ULL;
+    while (g0) {
+        int sq = std::countr_zero(g0);
+        g0 &= g0 - 1;
+        out |= rt.ray_diag(sq, occ);
+    }
+    return out;
+#else
     return bnn_prop_d1(g0, empty) | bnn_prop_d2(g0, empty);
+#endif
 }
 
 // 3-pass Kogge-Stone 1-bit dilated Step-GLU conv propagation (strides 1, 2, 4)
@@ -299,6 +410,11 @@ inline float apply_act_f(float z, uint8_t act) {
     }
 }
 
+} // namespace bsnn
+#include "nn_v7.hpp"
+#include "nn_v8.hpp"
+namespace bsnn {
+
 struct NetworkWeights {
     uint32_t version = 5;
     uint32_t num_inputs = 0;
@@ -357,6 +473,11 @@ struct NetworkWeights {
     std::vector<BnnReadout>         sub0_readouts;
     std::vector<BnnWeightedReadout> sub0_wreadouts;
 
+    // Scaled-Up Non-Differentiable Multi-Bucket Networks (bsnn v7 / v8)
+    V7Network v7;
+    V8Network v8;
+    inline bool is_fast_bit_net() const { return v7.active || v8.active; }
+
     // Pre-indexed generic sparsity acceleration tables
     std::vector<uint32_t> always_l2;
     std::vector<uint32_t> scale_l2;
@@ -392,6 +513,20 @@ struct NetworkWeights {
         if (!f || std::memcmp(magic, "BSNN", 4) != 0) return false;
 
         f.read(reinterpret_cast<char*>(&version), 4);
+        v7.active = false;
+        v8.active = false;
+        if (version == 7) {
+            f.read(reinterpret_cast<char*>(&num_inputs), 4);
+            h1_i32 = h1_i8 = h1 = h2 = h1_i8_padded = 0;
+            has_fast_head = true;
+            return v7.load(f);
+        }
+        if (version == 8 || version == 9) {
+            num_inputs = 773;
+            h1_i32 = h1_i8 = h1 = h2 = h1_i8_padded = 0;
+            has_fast_head = true;
+            return v8.load(f, version);
+        }
         if (version < 3 || version > 6) return false;
 
         f.read(reinterpret_cast<char*>(&num_inputs), 4);
@@ -660,6 +795,9 @@ public:
     std::vector<LazyFrame> frames;
     std::vector<float> h1_buf;
     std::vector<Sub0CacheEntry> sub0_cache;
+    std::vector<V7Network::Sub0CacheEntry> v7_cache;
+    std::vector<V8Network::Sub0CacheEntry> v8_cache;
+    mutable std::vector<V8Network::V8HkpFrame> v8_hkp;
     uint64_t active_bits[MAX_INPUT_WORDS]{};
     int num_words = 0;
     int sp = 0;
@@ -668,6 +806,17 @@ public:
     void init(const NetworkWeights* weights) {
         net = weights;
         capacity = INIT_STACK_DEPTH;
+        if (net->is_fast_bit_net()) {
+            frames.assign(capacity, LazyFrame{});
+            if (net->v7.active) v7_cache.assign(SUB0_CACHE_SIZE, V7Network::Sub0CacheEntry{});
+            if (net->v8.active) {
+                v8_cache.assign(SUB0_CACHE_SIZE, V8Network::Sub0CacheEntry{});
+                v8_hkp.assign(capacity, V8Network::V8HkpFrame{});
+            }
+            num_words = static_cast<int>((net->num_inputs + 63) / 64);
+            reset_empty();
+            return;
+        }
         acc32_stack.assign(static_cast<size_t>(capacity) * net->h1_i32, 0);
         acc8_stack.assign(static_cast<size_t>(capacity) * net->h1_i8_padded, -1);
         frames.assign(capacity, LazyFrame{});
@@ -680,12 +829,16 @@ public:
     void reset_empty() {
         sp = 0;
         std::memset(active_bits, 0, sizeof(active_bits));
-        std::memcpy(acc32_stack.data(), net->l1_i32_biases.data(), net->h1_i32 * sizeof(int32_t));
-        std::memset(acc8_stack.data(), -1, net->h1_i8_padded * sizeof(int8_t));
-        std::memcpy(acc8_stack.data(), net->l1_i8_biases.data(), net->h1_i8 * sizeof(int8_t));
         frames[0].computed = true;
         frames[0].n_add = 0;
         frames[0].n_sub = 0;
+        if (net->is_fast_bit_net()) {
+            if (!v8_hkp.empty()) v8_hkp[0].valid = false;
+            return;
+        }
+        std::memcpy(acc32_stack.data(), net->l1_i32_biases.data(), net->h1_i32 * sizeof(int32_t));
+        std::memset(acc8_stack.data(), -1, net->h1_i8_padded * sizeof(int8_t));
+        std::memcpy(acc8_stack.data(), net->l1_i8_biases.data(), net->h1_i8 * sizeof(int8_t));
         if (net->has_fast_head) {
             std::memcpy(frames[0].fast_acc, net->fast_biases, 4 * sizeof(int32_t));
         }
@@ -694,9 +847,20 @@ public:
     inline void push() {
         if (sp + 2 >= capacity) {
             capacity *= 2;
-            acc32_stack.resize(static_cast<size_t>(capacity) * net->h1_i32);
-            acc8_stack.resize(static_cast<size_t>(capacity) * net->h1_i8_padded, -1);
+            if (!net->is_fast_bit_net()) {
+                acc32_stack.resize(static_cast<size_t>(capacity) * net->h1_i32);
+                acc8_stack.resize(static_cast<size_t>(capacity) * net->h1_i8_padded, -1);
+            } else if (net->v8.active) {
+                v8_hkp.resize(capacity);
+            }
             frames.resize(capacity);
+        }
+        if (net->is_fast_bit_net()) {
+            ++sp;
+            frames[sp].n_add = 0;
+            frames[sp].n_sub = 0;
+            if (!v8_hkp.empty()) v8_hkp[sp].valid = false;
+            return;
         }
         const int32_t* prev_fast = frames[sp].fast_acc;
         ++sp;
@@ -721,6 +885,11 @@ public:
 
     inline void add_feature(int feat) {
         active_bits[feat >> 6] |= (1ULL << (feat & 63));
+        if (net->is_fast_bit_net()) {
+            if (sp > 0) frames[sp].added[frames[sp].n_add++] = static_cast<int16_t>(feat);
+            else if (!v8_hkp.empty()) v8_hkp[0].valid = false;
+            return;
+        }
         if (net->has_fast_head) {
             int32_t* fa = frames[sp].fast_acc;
             const uint32_t s = net->fast_col_ptr[feat], e = net->fast_col_ptr[feat + 1];
@@ -738,6 +907,11 @@ public:
 
     inline void sub_feature(int feat) {
         active_bits[feat >> 6] &= ~(1ULL << (feat & 63));
+        if (net->is_fast_bit_net()) {
+            if (sp > 0) frames[sp].removed[frames[sp].n_sub++] = static_cast<int16_t>(feat);
+            else if (!v8_hkp.empty()) v8_hkp[0].valid = false;
+            return;
+        }
         if (net->has_fast_head) {
             int32_t* fa = frames[sp].fast_acc;
             const uint32_t s = net->fast_col_ptr[feat], e = net->fast_col_ptr[feat + 1];
@@ -753,7 +927,56 @@ public:
         }
     }
 
+    inline const V8Network::V8HkpFrame* materialize_v8_hkp() const {
+        if (v8_hkp[sp].valid) return &v8_hkp[sp];
+        const auto& v = net->v8;
+        int base = sp;
+        while (base > 0 && !v8_hkp[base].valid) --base;
+        if (!v8_hkp[base].valid) {
+            // Recompute directly at sp from active_bits (base == 0 root init!)
+            v.recompute_hkp_side_a(active_bits, v8_hkp[sp]);
+            v.recompute_hkp_side_b(active_bits, v8_hkp[sp]);
+            v8_hkp[sp].valid = true;
+            return &v8_hkp[sp];
+        }
+        // Check if either king plane changed anywhere between base+1 .. sp
+        bool king_a_moved = false, king_b_moved = false;
+        const int ka_lo = v.kplane_a << 6, ka_hi = ka_lo + 64;
+        const int kb_lo = v.kplane_b << 6, kb_hi = kb_lo + 64;
+        for (int p = base + 1; p <= sp; ++p) {
+            const LazyFrame& fr = frames[p];
+            for (uint8_t i = 0; i < fr.n_add; ++i) {
+                int f = fr.added[i];
+                if (f >= ka_lo && f < ka_hi) king_a_moved = true;
+                else if (f >= kb_lo && f < kb_hi) king_b_moved = true;
+            }
+            for (uint8_t i = 0; i < fr.n_sub; ++i) {
+                int f = fr.removed[i];
+                if (f >= ka_lo && f < ka_hi) king_a_moved = true;
+                else if (f >= kb_lo && f < kb_hi) king_b_moved = true;
+            }
+        }
+        // Copy parent frame to sp (only updating non-moved king side incrementally!)
+        V8Network::V8HkpFrame& dst = v8_hkp[sp];
+        dst = v8_hkp[base];
+        const bool inc_a = !king_a_moved;
+        const bool inc_b = !king_b_moved;
+        if (inc_a || inc_b) {
+            for (int p = base + 1; p <= sp; ++p) {
+                const LazyFrame& fr = frames[p];
+                for (uint8_t i = 0; i < fr.n_sub; ++i) v.apply_hkp_feat_delta(dst, fr.removed[i], false, inc_a, inc_b);
+                for (uint8_t i = 0; i < fr.n_add; ++i) v.apply_hkp_feat_delta(dst, fr.added[i],   true,  inc_a, inc_b);
+            }
+        }
+        if (king_a_moved) v.recompute_hkp_side_a(active_bits, dst);
+        if (king_b_moved) v.recompute_hkp_side_b(active_bits, dst);
+        dst.valid = true;
+        return &dst;
+    }
+
     inline float forward_fast() const {
+        if (net->v8.active) return net->v8.forward_stage1_only(active_bits, materialize_v8_hkp());
+        if (net->v7.active) return net->v7.forward_stage1_only(active_bits);
         const int32_t* fa = frames[sp].fast_acc;
         const float inv_s = net->inv_scale;
         const int32_t fs = net->fixed_scale;
@@ -875,6 +1098,8 @@ public:
     }
 
     float forward() {
+        if (net->v8.active) return net->v8.forward_fast_cached(active_bits, v8_cache, materialize_v8_hkp());
+        if (net->v7.active) return net->v7.forward_fast_cached(active_bits, v7_cache);
         materialize();
 
         const uint32_t n32 = net->h1_i32;
@@ -1160,6 +1385,22 @@ public:
     }
 
     bool verify_exact(const std::vector<int>& active_features) {
+        if (net->is_fast_bit_net()) {
+            uint64_t exp_bits[MAX_INPUT_WORDS]{};
+            for (int feat : active_features) exp_bits[feat >> 6] |= (1ULL << (feat & 63));
+            for (int w = 0; w < num_words; ++w)
+                if (active_bits[w] != exp_bits[w]) return false;
+            if (net->v8.active) {
+                const auto* fr = materialize_v8_hkp();
+                V8Network::V8HkpFrame ref{};
+                net->v8.recompute_hkp_side_a(active_bits, ref);
+                net->v8.recompute_hkp_side_b(active_bits, ref);
+                for (int ob = 0; ob < V8_OUT_BUCKETS; ++ob) {
+                    if (fr->a[ob] != ref.a[ob] || fr->b[ob] != ref.b[ob]) return false;
+                }
+            }
+            return true;
+        }
         materialize();
         std::vector<int32_t> exp32 = net->l1_i32_biases;
         std::vector<int8_t>  exp8  = net->l1_i8_biases;

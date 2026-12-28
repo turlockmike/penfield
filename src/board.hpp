@@ -323,6 +323,10 @@ public:
     int halfmove = 0;
     int fullmove = 1;
     U64 hash = 0;
+    U64 pawn_hash = 0;
+    U64 nonpawn_hash[2]{};
+    U64 minor_hash = 0;
+    U64 major_hash = 0;
 
     std::vector<UndoState> history;
     std::vector<U64> rep_stack;
@@ -346,6 +350,10 @@ public:
         halfmove = 0;
         fullmove = 1;
         hash = 0;
+        pawn_hash = 0;
+        nonpawn_hash[0] = nonpawn_hash[1] = 0;
+        minor_hash = 0;
+        major_hash = 0;
         history.clear();
         rep_stack.clear();
     }
@@ -360,7 +368,14 @@ public:
         occ[c] |= b;
         all_occ |= b;
         piece_on[sq] = static_cast<uint8_t>((c << 3) | pt);
-        hash ^= T().zobrist_piece[c][pt][sq];
+        U64 z = T().zobrist_piece[c][pt][sq];
+        hash ^= z;
+        if (pt == PAWN) pawn_hash ^= z;
+        else {
+            nonpawn_hash[c] ^= z;
+            if (pt == KNIGHT || pt == BISHOP || pt == KING) minor_hash ^= z;
+            if (pt == ROOK   || pt == QUEEN  || pt == KING) major_hash ^= z;
+        }
     }
 
     inline void remove_piece(int c, int pt, int sq) {
@@ -369,7 +384,14 @@ public:
         occ[c] ^= b;
         all_occ ^= b;
         piece_on[sq] = 0xFF;
-        hash ^= T().zobrist_piece[c][pt][sq];
+        U64 z = T().zobrist_piece[c][pt][sq];
+        hash ^= z;
+        if (pt == PAWN) pawn_hash ^= z;
+        else {
+            nonpawn_hash[c] ^= z;
+            if (pt == KNIGHT || pt == BISHOP || pt == KING) minor_hash ^= z;
+            if (pt == ROOK   || pt == QUEEN  || pt == KING) major_hash ^= z;
+        }
     }
 
     void sync_nn_full() {
@@ -527,11 +549,15 @@ public:
         return false;
     }
 
-    inline bool is_repetition() const {
+    inline bool is_repetition(int ply = 128) const {
         int n = static_cast<int>(rep_stack.size());
         int limit = std::max(0, n - 1 - halfmove);
+        int seen = 0;
         for (int i = n - 3; i >= limit; i -= 2) {
-            if (rep_stack[i] == hash) return true;
+            if (rep_stack[i] == hash) {
+                if ((n - 1 - i) < ply) return true; // 2-fold inside search tree = draw
+                if (++seen >= 2) return true;       // across root into game history = require true 3-fold!
+            }
         }
         return false;
     }

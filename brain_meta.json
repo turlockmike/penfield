@@ -12,15 +12,15 @@
     "h2_skip_gated": 0,
     "h2_scale_gates": 2,
     "sub0_ops": 62,
-    "bnn_ops": 105,
-    "bnn_readouts": 50,
+    "bnn_ops": 113,
+    "bnn_readouts": 52,
     "bnn_quad_groups": 2,
     "nnz_w1_i32": 4465,
     "nnz_w1_i8": 3876,
     "avg_nnz_per_input": 10.790426908150065,
     "nnz_w2a": 129,
     "nnz_w2b": 54,
-    "file_bytes": 55954
+    "file_bytes": 56010
   },
   "l1_activations": {
     "Identity": 22,

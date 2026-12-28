@@ -75,8 +75,8 @@ def is_light_sq(sq: int) -> bool:
     return ((r + f) & 1) == 1
 
 
-MG_MATERIAL = [82, 337, 365, 477, 1025, 0]
-EG_MATERIAL = [94, 281, 297, 512, 936, 0]
+MG_MATERIAL = [90, 332, 355, 520, 1025, 0]
+EG_MATERIAL = [96, 290, 305, 525, 950, 0]
 
 
 def from_visual_table(tbl):
@@ -1308,14 +1308,14 @@ def build_chess_brain() -> BrainBuilder:
             out[sq] = sign * float(vals_w[rr])
         return out
 
-    passer_mg_by_rank = [0, 5, 10, 22, 44, 80, 135, 0]
-    passer_eg_by_rank = [0, 12, 24, 48, 88, 152, 245, 0]
+    passer_mg_by_rank = [0, 4, 8, 16, 30, 52, 85, 0]
+    passer_eg_by_rank = [0, 8, 16, 32, 56, 94, 140, 0]
     def_mg_by_rank    = [0, 0, 5, 10, 14, 18, 22, 0]
     def_eg_by_rank    = [0, 0, 4, 7, 11, 16, 22, 0]
     phalanx_mg        = [0, 0, 6, 12, 16, 20, 0, 0]
     phalanx_eg        = [0, 0, 5, 10, 16, 24, 0, 0]
-    prot_pass_w       = [0, 0, 8, 14, 24, 38, 55, 0]
-    conn_pass_half    = [0, 0, 4, 8, 14, 22.5, 36, 0]
+    prot_pass_w       = [0, 0, 5, 10, 16, 26, 38, 0]
+    conn_pass_half    = [0, 0, 3, 6, 10, 16, 25, 0]
 
     bb.sub0_wreadouts.append((W_PASSERS, W_PASSERS, rank_table(passer_mg_by_rank, +1.0, False), rank_table(passer_eg_by_rank, +1.0, False)))
     bb.sub0_wreadouts.append((B_PASSERS, B_PASSERS, rank_table(passer_mg_by_rank, -1.0, True),  rank_table(passer_eg_by_rank, -1.0, True)))
@@ -1461,6 +1461,15 @@ def build_chess_brain() -> BrainBuilder:
     emit(BNN_AND, T0, W_PASS_STOP, EMPTY); emit(BNN_ANDNOT, W_PASS_FREE, T0, B_ALL_ATK)
     emit(BNN_AND, T0, B_PASS_STOP, EMPTY); emit(BNN_ANDNOT, B_PASS_FREE, T0, W_ALL_ATK)
 
+    # 9. Exact Safe Pawn-Push Threats (Stockfish ThreatByPawnPush in 6 ops!)
+    W_PUSH_ATK, B_PUSH_ATK = W_K_RRAYS, B_K_RRAYS  # wait: W_HANG/B_HANG use W_K_RRAYS/B_K_RRAYS! Use W_K_BRAYS? No, CENTER4 uses it. Use W_SAFE_Q? No, readout uses it.
+    # Reuse W_DEF_NO_K / B_DEF_NO_K (no readouts reference W_DEF_NO_K/B_DEF_NO_K directly!)
+    W_PUSH_ATK, B_PUSH_ATK = W_DEF_NO_K, B_DEF_NO_K
+    emit(BNN_SHIFT, T0, WP, 0); emit(BNN_AND, T0, T0, EMPTY); emit(BNN_ANDNOT, T0, T0, B_PATK)
+    emit(BNN_CONV_MOORE, W_PUSH_ATK, T0, 0x30)
+    emit(BNN_SHIFT, T0, BP, 1); emit(BNN_AND, T0, T0, EMPTY); emit(BNN_ANDNOT, T0, T0, W_PATK)
+    emit(BNN_CONV_MOORE, B_PUSH_ATK, T0, 0xC0)
+
     # --- Linear & Weighted Spatial Readouts ---
     def add_ro(pa, pb, wmg, weg, mode=0):
         bb.bnn_readouts.append((pa, pb, mode, float(wmg), float(weg)))
@@ -1475,9 +1484,10 @@ def build_chess_brain() -> BrainBuilder:
     add_ro(W_SPACE_SQ, W_SPACE_SQ,  1.4,  0.0); add_ro(B_SPACE_SQ, B_SPACE_SQ, -1.4,  0.0)
     add_ro(W_SPACE_P,  W_SPACE_P,   1.4,  0.0); add_ro(B_SPACE_P,  B_SPACE_P,  -1.4,  0.0)
 
-    # 3. Crisp Exact Threats
+    # 3. Crisp Exact Threats + Safe Pawn-Push Threats!
     add_ro(B_HANG, B_HANG,       15.0, 12.0); add_ro(W_HANG, W_HANG,      -15.0, -12.0)
     add_ro(B_NONPAWN, W_PATK,    15.0, 10.0); add_ro(W_NONPAWN, B_PATK,   -15.0, -10.0)
+    add_ro(B_NONPAWN, W_PUSH_ATK, 14.0, 8.0); add_ro(W_NONPAWN, B_PUSH_ATK,-14.0, -8.0)
     add_ro(B_MAJORS, W_MIN_ATK,  14.0, 10.0); add_ro(W_MAJORS, B_MIN_ATK, -14.0, -10.0)
     add_ro(BQ, W_RATK,           16.0, 10.0); add_ro(WQ, B_RATK,          -16.0, -10.0)
 
@@ -1489,10 +1499,10 @@ def build_chess_brain() -> BrainBuilder:
     add_ro(W_PASS_FREE, W_PASS_FREE, 10.0, 20.0); add_ro(B_PASS_FREE, B_PASS_FREE, -10.0, -20.0)
 
     # 5. Exact Chebyshev King-Move Proximity to Passed-Pawn Stop Squares (EG)!
-    add_ro(W_PASS_STOP, W_KATK,  0.0,  18.0); add_ro(B_PASS_STOP, B_KATK,  0.0, -18.0)
+    add_ro(W_PASS_STOP, W_KATK,  0.0,  20.0); add_ro(B_PASS_STOP, B_KATK,  0.0, -20.0)
     add_ro(W_PASS_STOP, W_K2,    0.0,  10.0); add_ro(B_PASS_STOP, B_K2,    0.0, -10.0)
-    add_ro(W_PASS_STOP, B_KATK,  0.0, -28.0); add_ro(B_PASS_STOP, W_KATK,  0.0,  28.0)
-    add_ro(W_PASS_STOP, B_K2,    0.0, -14.0); add_ro(B_PASS_STOP, W_K2,    0.0,  14.0)
+    add_ro(W_PASS_STOP, B_KATK,  0.0, -38.0); add_ro(B_PASS_STOP, W_KATK,  0.0,  38.0)
+    add_ro(W_PASS_STOP, B_K2,    0.0, -18.0); add_ro(B_PASS_STOP, W_K2,    0.0,  18.0)
 
     # 6. Minor Piece Protected by Own Pawn + Bishop Outposts + Center4 Control
     add_ro(WN, W_PATK,  7.0, 5.0); add_ro(BN, B_PATK, -7.0, -5.0)
@@ -1506,11 +1516,11 @@ def build_chess_brain() -> BrainBuilder:
     blk_b_mg = [0.0] * 64; blk_b_eg = [0.0] * 64
     for r in range(1, 7):
         for f in range(8):
-            blk_w_mg[sq_rf(r + 1, f)] = -0.35 * passer_mg_by_rank[r]
-            blk_w_eg[sq_rf(r + 1, f)] = -0.40 * passer_eg_by_rank[r]
+            blk_w_mg[sq_rf(r + 1, f)] = -0.45 * passer_mg_by_rank[r]
+            blk_w_eg[sq_rf(r + 1, f)] = -0.50 * passer_eg_by_rank[r]
             rel_r = 7 - r
-            blk_b_mg[sq_rf(r - 1, f)] = +0.35 * passer_mg_by_rank[rel_r]
-            blk_b_eg[sq_rf(r - 1, f)] = +0.40 * passer_eg_by_rank[rel_r]
+            blk_b_mg[sq_rf(r - 1, f)] = +0.45 * passer_mg_by_rank[rel_r]
+            blk_b_eg[sq_rf(r - 1, f)] = +0.50 * passer_eg_by_rank[rel_r]
     bb.bnn_wreadouts.append((W_PASS_STOP, B_OCC, blk_w_mg, blk_w_eg))
     bb.bnn_wreadouts.append((B_PASS_STOP, W_OCC, blk_b_mg, blk_b_eg))
 

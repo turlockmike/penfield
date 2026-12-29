@@ -982,10 +982,15 @@ public:
         const bool inc_a = !king_a_moved;
         const bool inc_b = !king_b_moved;
         if (inc_a || inc_b) {
+            const bool cache_mid = (inc_a && inc_b);
             for (int p = base + 1; p <= sp; ++p) {
                 const LazyFrame& fr = frames[p];
                 for (uint8_t i = 0; i < fr.n_sub; ++i) v.apply_hkp_feat_delta(dst, fr.removed[i], false, inc_a, inc_b);
                 for (uint8_t i = 0; i < fr.n_add; ++i) v.apply_hkp_feat_delta(dst, fr.added[i],   true,  inc_a, inc_b);
+                if (cache_mid && p < sp) {
+                    v8_hkp[p] = dst;
+                    v8_hkp[p].valid = true;
+                }
             }
         }
         if (king_a_moved) v.recompute_hkp_side_a(active_bits, dst);
@@ -1041,10 +1046,19 @@ public:
                 for (uint8_t i = 0; i < fr.n_add; ++i) { int f = fr.added[i];   if ((f >> 6) < 12) bb[f >> 6] &= ~(1ULL << (f & 63)); }
                 for (uint8_t i = 0; i < fr.n_sub; ++i) { int f = fr.removed[i]; if ((f >> 6) < 12) bb[f >> 6] |=  (1ULL << (f & 63)); }
             }
+            const bool cache_mid = (inc_w && inc_b);
             for (int p = base + 1; p <= sp; ++p) {
                 const LazyFrame& fr = frames[p];
                 for (uint8_t i = 0; i < fr.n_sub; ++i) v.apply_v16_hm_delta(dst, bb, fr.removed[i], false, inc_w, inc_b);
                 for (uint8_t i = 0; i < fr.n_add; ++i) v.apply_v16_hm_delta(dst, bb, fr.added[i],   true,  inc_w, inc_b);
+                if (cache_mid && p < sp && bb[v.kplane_a] && bb[v.kplane_b]) {
+                    const uint8_t p_whm = ((std::countr_zero(bb[v.kplane_a]) & 7) < 4) ? 1 : 0;
+                    const uint8_t p_bhm = ((std::countr_zero(bb[v.kplane_b]) & 7) < 4) ? 1 : 0;
+                    if (p_whm == dst.w_hm && p_bhm == dst.b_hm) {
+                        v16_hm[p] = dst;
+                        v16_hm[p].valid = true;
+                    }
+                }
             }
         }
         if (!inc_w) v.recompute_v16_hm_w(active_bits, dst);

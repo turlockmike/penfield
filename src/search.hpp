@@ -354,42 +354,42 @@ struct WorkerData {
 };
 
 struct SearchParams {
-    int lmr_base        = 71;   // /100 -> 0.71 (SPSA v15.0 tuned on 4,000 games)
-    int lmr_div         = 188;  // /100 -> 1.88
-    int lmr_cut         = 972;  // non-tt_pv cut-node reduction
-    int lmr_hist_div    = 10;   // quiet history LMR divisor
-    int lmr_not_imp     = 1001; // !improving LMR penalty
-    int lmr_tt_cap      = 956;  // tt_capture LMR penalty
-    int lmr_ttpv        = 960;  // tt_pv LMR reduction bonus
-    int rfp_mult        = 49;   // matches Penfield 0.70x eval scale (~70 SF-cp/ply!)
-    int rfp_imp         = 19;
-    int rfp_doubt       = 0;    // SPSA found -5 (noise near 0 -> clean 0)
-    int razor_mult      = 180;
-    int razor_doubt     = 5;
+    int lmr_base        = 70;   // /100 -> 0.70 (SPSA v18.4 tuned on 3,840 games)
+    int lmr_div         = 205;  // /100 -> 2.05
+    int lmr_cut         = 912;  // non-tt_pv cut-node reduction
+    int lmr_hist_div    = 9;    // quiet history LMR divisor
+    int lmr_not_imp     = 841;  // !improving LMR penalty
+    int lmr_tt_cap      = 913;  // tt_capture LMR penalty
+    int lmr_ttpv        = 961;  // tt_pv LMR reduction bonus
+    int rfp_mult        = 51;   // matches Penfield 0.70x eval scale
+    int rfp_imp         = 24;
+    int rfp_doubt       = 0;    // noise near 0 -> clean 0
+    int razor_mult      = 162;
+    int razor_doubt     = 34;
     int nmp_base        = 3;
     int nmp_div         = 3;
-    int nmp_eval_div    = 140;
-    int fp_mult         = 73;
-    int fp_base         = 92;
-    int fp_doubt        = 4;
-    int lmr_doubt       = 27;   // Zero-Backprop Doubt head -> less LMR on uncertain/tactical nodes!
-    int qs_doubt        = 11;   // Zero-Backprop Doubt head -> wider QS futility on uncertain nodes!
-    int lmp_base        = 5;    // base quiet count in LMP (lmp_base + depth*depth)
-    int hist_prune_mult = 2411; // history leaf pruning threshold per lmr_depth
-    int see_q_mult      = 21;
-    int see_bad_cap     = 75;   // Stage-4 bad-capture SEE pruning multiplier per depth
-    int probcut_margin  = 167;
-    int qs_futility     = 129;
-    int qs_delta        = 149;
-    int lazy_qs         = 398;
-    int lazy_nm         = 483;
-    int corr_scale      = 285;  // divisor for corr_adjustment
-    int asp_delta       = 17;
+    int nmp_eval_div    = 148;
+    int fp_mult         = 77;
+    int fp_base         = 86;
+    int fp_doubt        = 1;
+    int lmr_doubt       = 35;   // Zero-Backprop 8r Doubt head -> less LMR on uncertain/tactical nodes!
+    int qs_doubt        = 10;   // Zero-Backprop 8r Doubt head -> wider QS futility on uncertain nodes!
+    int lmp_base        = 4;    // base quiet count in LMP (lmp_base + depth*depth)
+    int hist_prune_mult = 2608; // history leaf pruning threshold per lmr_depth
+    int see_q_mult      = 23;
+    int see_bad_cap     = 76;   // Stage-4 bad-capture SEE pruning multiplier per depth
+    int probcut_margin  = 185;
+    int qs_futility     = 144;
+    int qs_delta        = 154;
+    int lazy_qs         = 403;
+    int lazy_nm         = 485;
+    int corr_scale      = 288;  // divisor for corr_adjustment
+    int asp_delta       = 16;
     int threat_retreat  = 6;    // Stage-3 ordering bonus multiplier for retreating attacked pieces
-    int sing_margin     = 19;   // singular search margin * depth / 10
-    int nm_near_beta    = 0;    // NMP fail-low near-beta 1-ply reduction margin (0 = off)
-    int tm_base_div     = 29;   // base time divisor
-    int tm_inc_pct      = 58;   // increment share (%)
+    int sing_margin     = 20;   // singular search margin * depth / 10
+    int nm_near_beta    = 11;   // NMP fail-low near-beta 1-ply reduction margin
+    int tm_base_div     = 28;   // base time divisor
+    int tm_inc_pct      = 64;   // increment share (%)
 };
 
 class Searcher {

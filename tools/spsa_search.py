@@ -12,7 +12,13 @@ import re
 import subprocess
 import time
 
-FASTCHESS = r"C:\workspace\sf-lab\bin\fastchess_bin\fastchess-windows-x86-64\fastchess.exe"
+import os
+
+FASTCHESS = (
+    r"C:\workspace\sf-lab\bin\fastchess\fastchess-windows-x86-64\fastchess.exe"
+    if os.path.exists(r"C:\workspace\sf-lab\bin\fastchess\fastchess-windows-x86-64\fastchess.exe")
+    else r"C:\workspace\sf-lab\bin\fastchess_bin\fastchess-windows-x86-64\fastchess.exe"
+)
 BOOK      = r"C:\workspace\sf-lab\data\books\UHO_Lichess_4852_v1.epd"
 
 # (name, init_val, min_val, max_val, c_step, r_rate)
@@ -31,7 +37,7 @@ PARAMS = [
     ("razor_mult",     180.0,    90.0,  380.0,  28.0,  0.40),
     ("razor_doubt",      5.0,   -60.0,  220.0,  25.0,  0.40),
     ("nmp_eval_div",   140.0,    60.0,  300.0,  24.0,  0.40),
-    ("nm_near_beta",    25.0,     0.0,  160.0,  22.0,  0.40),
+    ("nm_near_beta",     0.0,     0.0,  160.0,  22.0,  0.40),
     ("fp_mult",         73.0,    25.0,  140.0,  10.0,  0.40),
     ("fp_base",         92.0,    10.0,  200.0,  18.0,  0.40),
     ("fp_doubt",         4.0,   -60.0,  180.0,  22.0,  0.40),
@@ -56,12 +62,13 @@ PARAMS = [
 
 
 def run_match(exe: str, brain: str, p_plus: dict, p_minus: dict, rounds: int, tc: str, conc: int, srand: int) -> tuple[int, int, int]:
-    cmd = [FASTCHESS, "-srand", str(srand), "-engine", f"cmd={exe}", "name=Plus"]
+    exe_dir = os.path.dirname(os.path.abspath(exe))
+    cmd = [FASTCHESS, "-srand", str(srand), "-engine", f"cmd={exe}", f"dir={exe_dir}", "name=Plus"]
     if brain:
         cmd.append(f"args=--brain {brain}")
     for k, v in p_plus.items():
         cmd.append(f"option.{k}={int(round(v))}")
-    cmd += ["-engine", f"cmd={exe}", "name=Minus"]
+    cmd += ["-engine", f"cmd={exe}", f"dir={exe_dir}", "name=Minus"]
     if brain:
         cmd.append(f"args=--brain {brain}")
     for k, v in p_minus.items():

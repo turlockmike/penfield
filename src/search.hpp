@@ -595,7 +595,7 @@ public:
             doubt_out = ce.doubt;
             return ce.eval;
         }
-        if (allow_lazy && b.nn->net->has_fast_head) {
+        if (allow_lazy && (b.bb[WHITE][QUEEN] | b.bb[BLACK][QUEEN]) && b.nn->net->has_fast_head) {
             float fast_w = b.nn->forward_fast();
             int fast_cp = static_cast<int>(std::lround(fast_w));
             int fast_stm = (b.side == WHITE) ? fast_cp : -fast_cp;
@@ -685,7 +685,7 @@ public:
         bool tt_hit = tt.probe(b.hash, tte);
         if (tt_hit) {
             tt_move = tte.best_move;
-            if (!pv_node) {
+            if (!pv_node && b.halfmove < 90) {
                 int tt_sc = TranspositionTable::score_from_tt(tte.score, ply);
                 uint8_t fl = tte.flag();
                 if (fl == TT_EXACT) return tt_sc;
@@ -710,6 +710,7 @@ public:
                 tt_static_eval = used_fast ? NO_EVAL : raw_eval;
             }
             static_eval = std::clamp(raw_eval + w.corr_adjustment(b, ply, sp.corr_scale), -MATE_BOUND + 1, MATE_BOUND - 1);
+            if (b.halfmove > 0) static_eval = (static_eval * (200 - b.halfmove)) / 200;
             best_score = static_eval;
             if (best_score >= beta) {
                 if (!tt_hit && tt_static_eval != NO_EVAL) {
@@ -738,6 +739,8 @@ public:
 
         int legal = 0;
         Move best_move = MOVE_NONE;
+        int q_cap_pcs[16], q_cap_tos[16], q_cap_vics[16];
+        int nq_caps = 0;
         for (int i = 0; i < ml.count; ++i) {
             Move m = pick_best_move(ml, scores, i);
 
@@ -753,6 +756,11 @@ public:
                 }
             }
 
+            const bool is_cap = move_is_capture(m);
+            const int c_from = move_from(m), c_to = move_to(m);
+            const int c_pc = is_cap ? (b.side * 6 + b.pt_at(c_from)) : 0;
+            const int c_vic = is_cap ? ((move_flag(m) == MF_EP) ? PAWN : (b.is_empty(c_to) ? PAWN : b.pt_at(c_to))) : 0;
+
             if (!b.make_move(m)) continue;
             tt.prefetch(b.hash);
             ++legal;
@@ -766,14 +774,21 @@ public:
                 if (sc > alpha) {
                     alpha = sc;
                     if (alpha >= beta) {
-                        if (move_is_capture(m)) {
-                            int from = move_from(m), to = move_to(m);
-                            int vic = (move_flag(m) == MF_EP) ? PAWN : (b.is_empty(to) ? PAWN : b.pt_at(to));
-                            update_hist_gravity(w.cap_hist[b.side * 6 + b.pt_at(from)][to][vic], 150);
+                        if (is_cap) {
+                            update_hist_gravity(w.cap_hist[c_pc][c_to][c_vic], 150);
+                            for (int qc = 0; qc < nq_caps; ++qc) {
+                                update_hist_gravity(w.cap_hist[q_cap_pcs[qc]][q_cap_tos[qc]][q_cap_vics[qc]], -120);
+                            }
                         }
                         break;
                     }
                 }
+            }
+            if (is_cap && nq_caps < 16) {
+                q_cap_pcs[nq_caps] = c_pc;
+                q_cap_tos[nq_caps] = c_to;
+                q_cap_vics[nq_caps] = c_vic;
+                ++nq_caps;
             }
         }
 
@@ -847,7 +862,7 @@ public:
             if (tt_hit) {
                 tt_move = tte.best_move;
                 tt_score = TranspositionTable::score_from_tt(tte.score, ply);
-                if (!pv_node && tte.depth >= depth) {
+                if (!pv_node && b.halfmove < 90 && tte.depth >= depth) {
                     uint8_t fl = tte.flag();
                     if (fl == TT_EXACT) return tt_score;
                     if (fl == TT_LOWER && tt_score >= beta) return tt_score;
@@ -876,6 +891,7 @@ public:
                 tt_static_eval = used_fast ? NO_EVAL : raw_eval;
             }
             static_eval = std::clamp(raw_eval + w.corr_adjustment(b, ply, sp.corr_scale), -MATE_BOUND + 1, MATE_BOUND - 1);
+            if (b.halfmove > 0) static_eval = (static_eval * (200 - b.halfmove)) / 200;
             eval = static_eval;
             if (tt_hit && std::abs(tt_score) < MATE_BOUND) {
                 uint8_t fl = tte.flag();
@@ -953,7 +969,7 @@ public:
         if (!pv_node && !in_chk && excluded == MOVE_NONE && depth >= 5 && std::abs(beta) < MATE_BOUND) {
             int pc_beta = beta + sp.probcut_margin - (improving ? 35 : 0);
             int pc_depth = depth - 4;
-            if (!(tt_hit && tte.depth >= pc_depth && tt_score < pc_beta)) {
+            if (!(tt_hit && tte.depth >= pc_depth && tt_score < pc_beta && (tte.flag() == TT_UPPER || tte.flag() == TT_EXACT))) {
                 MoveList pc_caps;
                 b.generate_moves(pc_caps, true);
                 int pc_scores[256];
@@ -1165,6 +1181,7 @@ public:
                     if (!pv_node && se_sc < se_beta - 30 && w.ss[ply].double_ext <= 6) {
                         extension = 2;
                         w.ss[ply].double_ext = (ply > 0 ? w.ss[ply - 1].double_ext : 0) + 1;
+                        if (is_quiet && se_sc < se_beta - 140) extension = 3;
                     }
                 } else if (se_beta >= beta) {
                     return se_beta; // Multi-Cut!
@@ -1230,9 +1247,11 @@ public:
 
                 sc = -negamax(w, b, new_depth - reduction, -alpha - 1, -alpha, ply + 1, true, true);
                 if (sc > alpha && reduction > 0) {
-                    const bool do_deeper = (!pv_node && sc > best_score + 45 + 2 * new_depth);
-                    int rd = new_depth + (do_deeper ? 1 : 0);
-                    sc = -negamax(w, b, rd, -alpha - 1, -alpha, ply + 1, true, !cut_node);
+                    const bool do_deeper    = (!pv_node && sc > best_score + 45 + 2 * new_depth);
+                    const bool do_shallower = (!pv_node && sc < best_score + new_depth);
+                    int rd = new_depth + (do_deeper ? 1 : 0) - (do_shallower ? 1 : 0);
+                    if (rd > new_depth - reduction)
+                        sc = -negamax(w, b, rd, -alpha - 1, -alpha, ply + 1, true, !cut_node);
                 }
                 if (sc > alpha && sc < beta) {
                     sc = -negamax(w, b, new_depth, -beta, -alpha, ply + 1, true, false);
@@ -1252,7 +1271,8 @@ public:
                     alpha = sc;
                     if (root) w.cur_root_move = m;
                     if (alpha >= beta) {
-                        int bonus = std::min(2200, 16 * depth * depth + 120 * depth);
+                        int hd = depth + (best_score > beta + 80 ? 1 : 0);
+                        int bonus = std::min(2400, 16 * hd * hd + 120 * hd);
                         if (bonus < 40) bonus = 40;
                         if (is_quiet) {
                             if (w.ss[ply].killers[0] != m) {
@@ -1304,6 +1324,23 @@ public:
                          : (best_score >= beta)       ? TT_LOWER
                                                       : TT_EXACT;
             tt.store(b.hash, best_move, best_score, tt_static_eval, depth, flag, ply, tt_pv);
+
+            // Prior-move fail-low quiet history bonus: opponent's previous quiet move refuted all our replies!
+            if (flag == TT_UPPER && ply >= 1 && w.ss[ply - 1].move != MOVE_NONE
+                && !move_is_capture(w.ss[ply - 1].move) && !move_is_promo(w.ss[ply - 1].move)
+                && w.ss[ply - 1].moved_pc >= 0) {
+                Move pm = w.ss[ply - 1].move;
+                int pf = move_from(pm), pt_ = move_to(pm), ppc = w.ss[ply - 1].moved_pc;
+                int them = b.side ^ 1;
+                int pbonus = std::min(1500, 12 * depth * depth + 80 * depth);
+                update_hist_gravity(w.history[them][pf][pt_][0][0], pbonus);
+                if (ply >= 2 && w.ss[ply - 2].moved_pc >= 0) {
+                    update_hist_gravity(w.ch_entry(w.ss[ply - 2].moved_pc, move_to(w.ss[ply - 2].move), ppc, pt_), pbonus);
+                }
+                if (ply >= 3 && w.ss[ply - 3].moved_pc >= 0) {
+                    update_hist_gravity(w.ch_entry(w.ss[ply - 3].moved_pc, move_to(w.ss[ply - 3].move), ppc, pt_), pbonus);
+                }
+            }
 
             // Update Multi-Table Static Eval Correction History on quiet/non-check positions!
             if (!in_chk && std::abs(best_score) < MATE_BOUND

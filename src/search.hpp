@@ -212,6 +212,7 @@ struct WorkerData {
     int seldepth = 0;
     int root_depth = 1;
     int thread_id = 0;
+    int nmp_min_ply = 0;
     int completed_depth = 0;
     int best_score = -INF_SCORE;
     Move best_move = MOVE_NONE;
@@ -225,6 +226,9 @@ struct WorkerData {
     int16_t cap_hist[12][64][6]{};
     Move countermove[12][64]{};
     std::vector<int16_t> cont_hist;
+    static constexpr size_t PHIST_SIZE = 256;
+    static constexpr size_t PHIST_MASK = PHIST_SIZE - 1;
+    std::vector<int16_t> pawn_hist; // [256][12][64] = 384 KB (L2-resident!)
 
     // 16K Per-Thread Zobrist Eval + Doubt Cache (256 KB, L2-resident! Zero extra RAM vs 16-byte padded entry!)
     struct EvalCacheEntry { uint64_t key = 0; int16_t eval = NO_EVAL; uint16_t doubt = 60; };
@@ -248,6 +252,7 @@ struct WorkerData {
 
     WorkerData()
         : cont_hist(12 * 64 * 12 * 64, 0),
+          pawn_hist(PHIST_SIZE * 12 * 64, 0),
           eval_cache(ECACHE_SIZE),
           pawn_corr(2 * CORR_SIZE, 0),
           nonpawn_corr(4 * CORR_SIZE, 0),
@@ -260,6 +265,7 @@ struct WorkerData {
         std::memset(cap_hist, 0, sizeof(cap_hist));
         std::memset(countermove, 0, sizeof(countermove));
         std::fill(cont_hist.begin(), cont_hist.end(), 0);
+        std::fill(pawn_hist.begin(), pawn_hist.end(), 0);
         std::fill(eval_cache.begin(), eval_cache.end(), EvalCacheEntry{});
         std::fill(pawn_corr.begin(), pawn_corr.end(), 0);
         std::fill(nonpawn_corr.begin(), nonpawn_corr.end(), 0);
@@ -319,6 +325,7 @@ struct WorkerData {
                 for (int t = 0; t < 64; ++t)
                     low_ply_hist[p][f][t] = static_cast<int16_t>(low_ply_hist[p][f][t] / 2);
         for (auto& v : cont_hist) v = static_cast<int16_t>(v / 2);
+        for (auto& v : pawn_hist) v = static_cast<int16_t>(v / 2);
         for (int p = 0; p < 12; ++p)
             for (int sq = 0; sq < 64; ++sq)
                 for (int c = 0; c < 6; ++c)
@@ -333,6 +340,16 @@ struct WorkerData {
     inline int ch_get(int prev_pc, int prev_to, int cur_pc, int cur_to) const {
         size_t idx = (((static_cast<size_t>(prev_pc) * 64 + prev_to) * 12 + cur_pc) * 64 + cur_to);
         return cont_hist[idx];
+    }
+
+    inline int16_t& ph_entry(U64 pawn_hash, int pc, int to) {
+        size_t idx = (((static_cast<size_t>(pawn_hash & PHIST_MASK) * 12 + pc) * 64) + to);
+        return pawn_hist[idx];
+    }
+
+    inline int ph_get(U64 pawn_hash, int pc, int to) const {
+        size_t idx = (((static_cast<size_t>(pawn_hash & PHIST_MASK) * 12 + pc) * 64) + to);
+        return pawn_hist[idx];
     }
 };
 
@@ -624,7 +641,7 @@ public:
         const int pc = b.side * 6 + b.pt_at(from);
         const int tf = (enemy_threats & (1ULL << from)) ? 1 : 0;
         const int tt_ = (enemy_threats & (1ULL << to)) ? 1 : 0;
-        int sc = w.history[b.side][from][to][tf][tt_];
+        int sc = w.history[b.side][from][to][tf][tt_] + (w.ph_get(b.pawn_hash, pc, to) / 2);
         if (ply < 4) sc += w.low_ply_hist[ply][from][to] * 2;
         if (ply >= 1 && w.ss[ply - 1].moved_pc >= 0) {
             sc += w.ch_get(w.ss[ply - 1].moved_pc, move_to(w.ss[ply - 1].move), pc, to);
@@ -802,12 +819,13 @@ public:
         return best_score;
     }
 
-    void update_quiet_histories(WorkerData& w, int side, Move m, int moved_pc, int ply, int bonus, U64 enemy_threats) {
+    void update_quiet_histories(WorkerData& w, int side, Move m, int moved_pc, int ply, int bonus, U64 enemy_threats, U64 pawn_hash) {
         const int from = move_from(m);
         const int to = move_to(m);
         const int tf = (enemy_threats & (1ULL << from)) ? 1 : 0;
         const int tt_ = (enemy_threats & (1ULL << to)) ? 1 : 0;
         update_hist_gravity(w.history[side][from][to][tf][tt_], bonus);
+        update_hist_gravity(w.ph_entry(pawn_hash, moved_pc, to), bonus);
         if (ply < 4) update_hist_gravity(w.low_ply_hist[ply][from][to], bonus);
         if (ply >= 1 && w.ss[ply - 1].moved_pc >= 0) {
             update_hist_gravity(w.ch_entry(w.ss[ply - 1].moved_pc, move_to(w.ss[ply - 1].move), moved_pc, to), bonus);
@@ -944,6 +962,7 @@ public:
         // Adaptive Null-Move Pruning + Zugzwang Verification + Mate-Threat Detection
         bool mate_threat = false;
         if (allow_null && !pv_node && !in_chk && excluded == MOVE_NONE
+            && ply >= w.nmp_min_ply
             && depth >= 3 && eval >= beta && static_eval >= beta - 10 * depth + 30
             && b.has_non_pawn_material(b.side)) {
             int R = sp.nmp_base + depth / std::max(2, sp.nmp_div) + std::min(3, (eval - beta) / std::max(40, sp.nmp_eval_div));
@@ -957,7 +976,9 @@ public:
             if (sc >= beta) {
                 if (sc >= MATE_BOUND) sc = beta;
                 if (depth < 10 || std::abs(beta) >= MATE_BOUND) return sc;
+                w.nmp_min_ply = ply + (3 * (depth - R)) / 4;
                 int vsc = negamax(w, b, depth - R, beta - 1, beta, ply, false, false);
+                w.nmp_min_ply = 0;
                 if (stop_flag.load(std::memory_order_relaxed)) return 0;
                 if (vsc >= beta) return sc;
             } else if (sp.nm_near_beta > 0 && depth >= 4 && sc >= beta - sp.nm_near_beta) {
@@ -1283,9 +1304,9 @@ public:
                                 w.countermove[w.ss[ply - 1].moved_pc][move_to(w.ss[ply - 1].move)] = m;
                             }
                             if (!threats_computed) { enemy_threats = compute_enemy_threats(b); threats_computed = true; }
-                            update_quiet_histories(w, b.side, m, moved_pc, ply, bonus, enemy_threats);
+                            update_quiet_histories(w, b.side, m, moved_pc, ply, bonus, enemy_threats, b.pawn_hash);
                             for (int q = 0; q < n_quiets; ++q) {
-                                update_quiet_histories(w, b.side, quiets_tried[q], quiet_pcs[q], ply, -bonus, enemy_threats);
+                                update_quiet_histories(w, b.side, quiets_tried[q], quiet_pcs[q], ply, -bonus, enemy_threats, b.pawn_hash);
                             }
                         } else {
                             update_hist_gravity(w.cap_hist[moved_pc][to][victim_pt], bonus);
@@ -1378,6 +1399,7 @@ public:
 
     Move search_worker(WorkerData& w, Board& b, bool verbose) {
         w.nodes = 0;
+        w.nmp_min_ply = 0;
         w.completed_depth = 0;
         w.best_score = -INF_SCORE;
         w.best_move = MOVE_NONE;

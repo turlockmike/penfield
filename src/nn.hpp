@@ -521,7 +521,7 @@ struct NetworkWeights {
             has_fast_head = true;
             return v7.load(f);
         }
-        if (version >= 8 && version <= 14) {
+        if (version >= 8 && version <= 15) {
             num_inputs = 773;
             h1_i32 = h1_i8 = h1 = h2 = h1_i8_padded = 0;
             has_fast_head = true;
@@ -798,6 +798,7 @@ public:
     std::vector<V7Network::Sub0CacheEntry> v7_cache;
     std::vector<V8Network::Sub0CacheEntry> v8_cache;
     mutable std::vector<V8Network::V8HkpFrame> v8_hkp;
+    mutable std::vector<V8Network::V15SpecFrame> v15_spec;
     uint64_t active_bits[MAX_INPUT_WORDS]{};
     int num_words = 0;
     int sp = 0;
@@ -812,6 +813,8 @@ public:
             if (net->v8.active) {
                 v8_cache.assign(SUB0_CACHE_SIZE, V8Network::Sub0CacheEntry{});
                 v8_hkp.assign(capacity, V8Network::V8HkpFrame{});
+                if (net->v8.has_v15_spec) v15_spec.assign(capacity, V8Network::V15SpecFrame{});
+                else v15_spec.clear();
             }
             num_words = static_cast<int>((net->num_inputs + 63) / 64);
             reset_empty();
@@ -834,6 +837,7 @@ public:
         frames[0].n_sub = 0;
         if (net->is_fast_bit_net()) {
             if (!v8_hkp.empty()) v8_hkp[0].valid = false;
+            if (!v15_spec.empty()) v15_spec[0].valid = false;
             return;
         }
         std::memcpy(acc32_stack.data(), net->l1_i32_biases.data(), net->h1_i32 * sizeof(int32_t));
@@ -852,6 +856,7 @@ public:
                 acc8_stack.resize(static_cast<size_t>(capacity) * net->h1_i8_padded, -1);
             } else if (net->v8.active) {
                 v8_hkp.resize(capacity);
+                if (!v15_spec.empty()) v15_spec.resize(capacity);
             }
             frames.resize(capacity);
         }
@@ -860,6 +865,7 @@ public:
             frames[sp].n_add = 0;
             frames[sp].n_sub = 0;
             if (!v8_hkp.empty()) v8_hkp[sp].valid = false;
+            if (!v15_spec.empty()) v15_spec[sp].valid = false;
             return;
         }
         const int32_t* prev_fast = frames[sp].fast_acc;
@@ -887,7 +893,10 @@ public:
         active_bits[feat >> 6] |= (1ULL << (feat & 63));
         if (net->is_fast_bit_net()) {
             if (sp > 0) frames[sp].added[frames[sp].n_add++] = static_cast<int16_t>(feat);
-            else if (!v8_hkp.empty()) v8_hkp[0].valid = false;
+            else {
+                if (!v8_hkp.empty()) v8_hkp[0].valid = false;
+                if (!v15_spec.empty()) v15_spec[0].valid = false;
+            }
             return;
         }
         if (net->has_fast_head) {
@@ -909,7 +918,10 @@ public:
         active_bits[feat >> 6] &= ~(1ULL << (feat & 63));
         if (net->is_fast_bit_net()) {
             if (sp > 0) frames[sp].removed[frames[sp].n_sub++] = static_cast<int16_t>(feat);
-            else if (!v8_hkp.empty()) v8_hkp[0].valid = false;
+            else {
+                if (!v8_hkp.empty()) v8_hkp[0].valid = false;
+                if (!v15_spec.empty()) v15_spec[0].valid = false;
+            }
             return;
         }
         if (net->has_fast_head) {
@@ -970,6 +982,27 @@ public:
         }
         if (king_a_moved) v.recompute_hkp_side_a(active_bits, dst);
         if (king_b_moved) v.recompute_hkp_side_b(active_bits, dst);
+        dst.valid = true;
+        return &dst;
+    }
+
+    inline const V8Network::V15SpecFrame* materialize_v15_spec() const {
+        if (v15_spec.empty()) return nullptr;
+        if (v15_spec[sp].valid) return &v15_spec[sp];
+        const auto& v = net->v8;
+        int base = sp;
+        while (base > 0 && !v15_spec[base].valid) --base;
+        if (!v15_spec[base].valid) {
+            v.recompute_v15_spec(active_bits, v15_spec[sp]);
+            return &v15_spec[sp];
+        }
+        V8Network::V15SpecFrame& dst = v15_spec[sp];
+        dst = v15_spec[base];
+        for (int p = base + 1; p <= sp; ++p) {
+            const LazyFrame& fr = frames[p];
+            for (uint8_t i = 0; i < fr.n_sub; ++i) v.apply_spec_feat_delta(dst, fr.removed[i], false);
+            for (uint8_t i = 0; i < fr.n_add; ++i) v.apply_spec_feat_delta(dst, fr.added[i],   true);
+        }
         dst.valid = true;
         return &dst;
     }
@@ -1100,7 +1133,8 @@ public:
     float forward_with_doubt(int& doubt_out) {
         if (net->v8.active) {
             float d = 50.0f;
-            float sc = net->v8.forward_fast_cached(active_bits, v8_cache, materialize_v8_hkp(), &d);
+            float sc = net->v8.forward_fast_cached(active_bits, v8_cache, materialize_v8_hkp(), &d,
+                                                   net->v8.has_v15_spec ? materialize_v15_spec() : nullptr);
             doubt_out = static_cast<int>(std::lround(d));
             return sc;
         }
@@ -1109,7 +1143,8 @@ public:
     }
 
     float forward() {
-        if (net->v8.active) return net->v8.forward_fast_cached(active_bits, v8_cache, materialize_v8_hkp());
+        if (net->v8.active) return net->v8.forward_fast_cached(active_bits, v8_cache, materialize_v8_hkp(), nullptr,
+                                                               net->v8.has_v15_spec ? materialize_v15_spec() : nullptr);
         if (net->v7.active) return net->v7.forward_fast_cached(active_bits, v7_cache);
         materialize();
 
@@ -1408,6 +1443,14 @@ public:
                 net->v8.recompute_hkp_side_b(active_bits, ref);
                 for (int ob = 0; ob < int(net->v8.n_out_buckets); ++ob) {
                     if (fr->a[ob] != ref.a[ob] || fr->b[ob] != ref.b[ob]) return false;
+                }
+                if (net->v8.has_v15_spec) {
+                    const auto* sfr = materialize_v15_spec();
+                    V8Network::V15SpecFrame sref{};
+                    net->v8.recompute_v15_spec(active_bits, sref);
+                    for (int h = 0; h < V15_SPEC_H; ++h) {
+                        if (sfr->hw[h] != sref.hw[h] || sfr->hb[h] != sref.hb[h]) return false;
+                    }
                 }
             }
             return true;

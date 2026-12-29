@@ -150,7 +150,7 @@ int main(int argc, char** argv) {
         if (cmd.empty()) continue;
 
         if (cmd == "uci") {
-            std::cout << "id name Penfield 16.0 (Zero Backprop NN)\n";
+            std::cout << "id name Penfield 20.0 (Zero Backprop NN)\n";
             std::cout << "id author Hand-Wired Weights (Zero Backprop)\n";
             std::cout << "option name Hash type spin default 64 min 1 max 1024\n";
             std::cout << "option name Threads type spin default 1 min 1 max 16\n";
@@ -295,12 +295,12 @@ int main(int argc, char** argv) {
             } else if (!lim.infinite && (wtime > 0 || btime > 0)) {
                 int64_t rem = (board.side == WHITE) ? wtime : btime;
                 int64_t inc = (board.side == WHITE) ? winc  : binc;
-                int64_t overhead = 20;
+                int64_t overhead = 40;
                 int64_t usable = std::max<int64_t>(1, rem - overhead);
                 int64_t div = (movestogo > 0) ? (movestogo + 2) : std::max(10, searcher.sp.tm_base_div);
                 int64_t target = usable / div + (inc * std::clamp(searcher.sp.tm_inc_pct, 20, 100)) / 100;
                 int64_t max_soft = std::max<int64_t>(1, usable / 3);
-                int64_t max_hard = std::max<int64_t>(2, (usable * 2) / 3);
+                int64_t max_hard = std::max<int64_t>(2, usable / 2);
                 lim.soft_ms = std::clamp<int64_t>(target, 1, max_soft);
                 lim.hard_ms = std::clamp<int64_t>(target * 3, 2, max_hard);
             } else if (!lim.infinite && lim.max_depth == 64 && lim.max_nodes == 0) {

@@ -314,22 +314,11 @@ struct WorkerData {
     }
 
     void decay_between_moves() {
-        for (int c = 0; c < 2; ++c)
-            for (int f = 0; f < 64; ++f)
-                for (int t = 0; t < 64; ++t)
-                    for (int tf = 0; tf < 2; ++tf)
-                        for (int tt_ = 0; tt_ < 2; ++tt_)
-                            history[c][f][t][tf][tt_] = static_cast<int16_t>(history[c][f][t][tf][tt_] / 2);
+        // Gravity history self-decays; only decay tiny 32KB low_ply_hist to preserve warm L2/L3 cache & prevent 12T move-start stalls!
         for (int p = 0; p < 4; ++p)
             for (int f = 0; f < 64; ++f)
                 for (int t = 0; t < 64; ++t)
                     low_ply_hist[p][f][t] = static_cast<int16_t>(low_ply_hist[p][f][t] / 2);
-        for (auto& v : cont_hist) v = static_cast<int16_t>(v / 2);
-        for (auto& v : pawn_hist) v = static_cast<int16_t>(v / 2);
-        for (int p = 0; p < 12; ++p)
-            for (int sq = 0; sq < 64; ++sq)
-                for (int c = 0; c < 6; ++c)
-                    cap_hist[p][sq][c] = static_cast<int16_t>(cap_hist[p][sq][c] / 2);
     }
 
     inline int16_t& ch_entry(int prev_pc, int prev_to, int cur_pc, int cur_to) {
@@ -686,7 +675,7 @@ public:
     }
 
     int qsearch(WorkerData& w, Board& b, int alpha, int beta, int ply) {
-        if ((++w.nodes & 1023) == 0) check_time(w);
+        if ((++w.nodes & 511) == 0) check_time(w);
         if (stop_flag.load(std::memory_order_relaxed)) return 0;
         if (ply > w.seldepth) w.seldepth = ply;
         if (ply >= MAX_PLY - 1) return b.evaluate_stm();
@@ -842,7 +831,7 @@ public:
     }
 
     int negamax(WorkerData& w, Board& b, int depth, int alpha, int beta, int ply, bool allow_null, bool cut_node) {
-        if ((++w.nodes & 1023) == 0) check_time(w);
+        if ((++w.nodes & 511) == 0) check_time(w);
         if (stop_flag.load(std::memory_order_relaxed)) return 0;
 
         const bool root = (ply == 0);

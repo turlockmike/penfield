@@ -375,7 +375,7 @@ static void solve_cg_hier(int R, int F, int T, std::vector<V14Row>& train, std::
 
 static std::vector<V14Row> load_rows(const std::string& path, const bsnn::V8Network& v8,
                                      size_t max_pos, size_t stride, double wdl_blend, double score_scale,
-                                     bool tact_only = false) {
+                                     bool tact_only = false, double res_scale = 500.0) {
     std::vector<V14Row> rows;
     rows.reserve(max_pos);
     std::vector<bsnn::V8Network::Sub0CacheEntry> cache(4096);
@@ -401,7 +401,7 @@ static std::vector<V14Row> load_rows(const std::string& path, const bsnn::V8Netw
 
         const double sgn = (e.pos.sideToMove() == chess::Color::White) ? 1.0 : -1.0;
         const float y_sf = float(std::clamp(sgn * double(e.score) * score_scale, -1800.0, 1800.0));
-        const float res_cp = float(sgn * double(e.result) * 500.0);
+        const float res_cp = float(sgn * double(e.result) * res_scale);
         const float y_tgt = float((1.0 - wdl_blend) * y_sf + wdl_blend * res_cp);
 
         V14Row row{};
@@ -449,6 +449,7 @@ int main(int argc, char** argv) {
     size_t n_val   = 100000;
     size_t stride  = 2;
     double wdl_blend   = 0.05;
+    double res_scale   = 500.0;
     double score_scale = 100.0 / 208.0;
 
     for (int i = 1; i < argc; ++i) {
@@ -457,6 +458,8 @@ int main(int argc, char** argv) {
         else if (a == "--out" && i + 1 < argc) out_path = argv[++i];
         else if (a == "--n_train" && i + 1 < argc) n_train = std::stoull(argv[++i]);
         else if (a == "--stride" && i + 1 < argc) stride = std::stoull(argv[++i]);
+        else if (a == "--wdl" && i + 1 < argc) wdl_blend = std::stod(argv[++i]);
+        else if (a == "--res_scale" && i + 1 < argc) res_scale = std::stod(argv[++i]);
     }
 
     bsnn::NetworkWeights nw;
@@ -471,7 +474,7 @@ int main(int argc, char** argv) {
 
     const int T = std::min(16, std::max(1, int(std::thread::hardware_concurrency())));
     std::cout << "=== Penfield v18.1 (bsnn v14) Ultra-Fast Smooth 8-Regime Solver ===\n";
-    auto train    = load_rows(train_path, v14, n_train, stride, wdl_blend, score_scale, false);
+    auto train    = load_rows(train_path, v14, n_train, stride, wdl_blend, score_scale, false, res_scale);
     auto val      = load_rows(val_path,   v14, n_val,   2,      0.0,       score_scale, false);
     auto val_tact = load_rows(val_path,   v14, 15000,   2,      0.0,       score_scale, true);
 

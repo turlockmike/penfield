@@ -67,6 +67,8 @@ constexpr int V14_PP_OWN         = 48 * 47 / 2; // 1,128 own pawn pairs
 constexpr int V14_PP_X           = 48 * 48;     // 2,304 cross pawn pairs
 constexpr int V14_PP_STRIDE      = V14_PP_OWN + V14_PP_X; // 3,432 int16s/regime (scale=32)
 constexpr int V14_SCALE_DIM      = 16;   // 16 exact closed-form multiplicative draw/fortress damping weights (<=0)
+constexpr int V15_SPEC_H         = 128;  // 128 shared swap-antisymmetric spectral eigenpairs (Rank-256, 4 ZMMs, ~8 ns!)
+constexpr float V15_SPEC_SCALE   = 4096.0f;
 
 struct V8StepTree {
     uint8_t feat[V8_TREE_DEPTH]{};
@@ -148,6 +150,10 @@ struct V8Network {
     std::vector<int16_t>          v14_sp_w;    // [20 * 15872] (scale=32)
     std::vector<int16_t>          v14_pp_w;    // [4 * 3432]   (scale=32)
     std::array<float, V14_SCALE_DIM> v14_scale_w{}; // 14 damping weights <= 0.0f
+    // Stage-2 v15 (Penfield v20.0): Zero-Backprop Incremental Spectral Piece-Piece NNUE Layer (H=128 = Rank-256!)
+    bool                          has_v15_spec = false;
+    std::vector<int16_t>          v15_spec_u;   // [768 * V15_SPEC_H] quantized int16 (scale=4096)
+    std::vector<float>            v15_spec_w;   // [V14_REGIMES * V15_SPEC_H] unscaled readout weights (hw^2 - hb^2)
 
     // Exported plane indices from Sub0 (loaded from header so C++ stays generic)
     uint8_t p_outpost_a = 67, p_outpost_b = 68;
@@ -215,6 +221,20 @@ struct V8Network {
         int32_t cross_anti[48][48]{}; // wx[a][b] - wx[b][a] -> 1 lookup per (wp,bp) pair!
     };
     std::array<V14PPRegime, V14_PP_REGIMES> v14_pp_rt{};
+
+    // Runtime-packed 64-byte aligned AVX-512 v15 Spectral Piece-Piece tables (~196 KB L2-resident!)
+    struct alignas(64) V15SpecRow { int16_t v[V15_SPEC_H]; };
+    static_assert(sizeof(V15SpecRow) == 256);
+    std::vector<V15SpecRow> v15_spec_u_rt; // [768] rows (0..383 own, 384..767 opp)
+    struct alignas(64) V15SpecOut { float w[V15_SPEC_H]; };
+    std::array<V15SpecOut, V14_REGIMES> v15_spec_w_rt{};
+
+    // Lazy incremental Spectral Piece-Piece accumulator frame (NEVER needs king-move refreshes!)
+    struct alignas(64) V15SpecFrame {
+        int16_t hw[V15_SPEC_H]{};
+        int16_t hb[V15_SPEC_H]{};
+        bool    valid = false;
+    };
 
     // Lazy incremental 32-bucket HalfKP-32 accumulator frame (int32 = zero overflow!)
     struct alignas(64) V8HkpFrame {
@@ -372,6 +392,17 @@ struct V8Network {
         } else {
             v14_512.clear();
         }
+        if (has_v15_spec) {
+            v15_spec_u_rt.resize(768);
+            for (int r = 0; r < 768; ++r)
+                std::memcpy(v15_spec_u_rt[r].v, v15_spec_u.data() + size_t(r) * V15_SPEC_H, V15_SPEC_H * sizeof(int16_t));
+            const float inv2 = 1.0f / (V15_SPEC_SCALE * V15_SPEC_SCALE);
+            for (int g = 0; g < V14_REGIMES; ++g)
+                for (int h = 0; h < V15_SPEC_H; ++h)
+                    v15_spec_w_rt[g].w[h] = v15_spec_w[size_t(g) * V15_SPEC_H + h] * inv2;
+        } else {
+            v15_spec_u_rt.clear();
+        }
     }
 
     inline void avx2_add_row(int32_t* dst, const int16_t* src) const {
@@ -475,6 +506,95 @@ struct V8Network {
         }
     }
 
+    static inline void avx512_add_i16_128(int16_t* dst, const int16_t* src) {
+#if defined(__AVX512BW__) && defined(__AVX512F__)
+        for (int i = 0; i < V15_SPEC_H; i += 32) {
+            __m512i a = _mm512_load_si512(reinterpret_cast<const void*>(dst + i));
+            __m512i b = _mm512_load_si512(reinterpret_cast<const void*>(src + i));
+            _mm512_store_si512(reinterpret_cast<void*>(dst + i), _mm512_add_epi16(a, b));
+        }
+#else
+        for (int i = 0; i < V15_SPEC_H; ++i) dst[i] = int16_t(dst[i] + src[i]);
+#endif
+    }
+
+    static inline void avx512_sub_i16_128(int16_t* dst, const int16_t* src) {
+#if defined(__AVX512BW__) && defined(__AVX512F__)
+        for (int i = 0; i < V15_SPEC_H; i += 32) {
+            __m512i a = _mm512_load_si512(reinterpret_cast<const void*>(dst + i));
+            __m512i b = _mm512_load_si512(reinterpret_cast<const void*>(src + i));
+            _mm512_store_si512(reinterpret_cast<void*>(dst + i), _mm512_sub_epi16(a, b));
+        }
+#else
+        for (int i = 0; i < V15_SPEC_H; ++i) dst[i] = int16_t(dst[i] - src[i]);
+#endif
+    }
+
+    inline void recompute_v15_spec(const uint64_t* active_bits, V15SpecFrame& fr) const {
+        std::memset(fr.hw, 0, sizeof(fr.hw));
+        std::memset(fr.hb, 0, sizeof(fr.hb));
+        for (int pt = 0; pt < 6; ++pt) {
+            const int base = pt * 64;
+            for (uint64_t bb = active_bits[pt]; bb; bb &= bb - 1) {
+                const int idx = base + std::countr_zero(bb);
+                avx512_add_i16_128(fr.hw, v15_spec_u_rt[idx].v);
+                avx512_add_i16_128(fr.hb, v15_spec_u_rt[384 + idx].v);
+            }
+            for (uint64_t bb = active_bits[6 + pt]; bb; bb &= bb - 1) {
+                const int idx = base + (std::countr_zero(bb) ^ 56);
+                avx512_add_i16_128(fr.hw, v15_spec_u_rt[384 + idx].v);
+                avx512_add_i16_128(fr.hb, v15_spec_u_rt[idx].v);
+            }
+        }
+        fr.valid = true;
+    }
+
+    inline void apply_spec_feat_delta(V15SpecFrame& fr, int feat, bool is_add) const {
+        const int pl = feat >> 6;
+        if (pl >= 12) return;
+        const int sq = feat & 63;
+        int rw, rb;
+        if (pl < 6) {
+            const int idx = pl * 64 + sq;
+            rw = idx; rb = 384 + idx;
+        } else {
+            const int idx = (pl - 6) * 64 + (sq ^ 56);
+            rw = 384 + idx; rb = idx;
+        }
+        if (is_add) {
+            avx512_add_i16_128(fr.hw, v15_spec_u_rt[rw].v);
+            avx512_add_i16_128(fr.hb, v15_spec_u_rt[rb].v);
+        } else {
+            avx512_sub_i16_128(fr.hw, v15_spec_u_rt[rw].v);
+            avx512_sub_i16_128(fr.hb, v15_spec_u_rt[rb].v);
+        }
+    }
+
+    inline float eval_v15_spec_avx512(int reg8, const uint64_t* active_bits, const V15SpecFrame* fr) const {
+        V15SpecFrame tmp;
+        if (fr == nullptr) { recompute_v15_spec(active_bits, tmp); fr = &tmp; }
+        const float* ww = v15_spec_w_rt[reg8].w;
+#if defined(__AVX512F__)
+        __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
+        for (int i = 0; i < V15_SPEC_H; i += 32) {
+            const __m512 fw0 = _mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(_mm256_load_si256(reinterpret_cast<const __m256i*>(fr->hw + i))));
+            const __m512 fb0 = _mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(_mm256_load_si256(reinterpret_cast<const __m256i*>(fr->hb + i))));
+            const __m512 fw1 = _mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(_mm256_load_si256(reinterpret_cast<const __m256i*>(fr->hw + i + 16))));
+            const __m512 fb1 = _mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(_mm256_load_si256(reinterpret_cast<const __m256i*>(fr->hb + i + 16))));
+            acc0 = _mm512_fmadd_ps(_mm512_fmsub_ps(fw0, fw0, _mm512_mul_ps(fb0, fb0)), _mm512_load_ps(ww + i),      acc0);
+            acc1 = _mm512_fmadd_ps(_mm512_fmsub_ps(fw1, fw1, _mm512_mul_ps(fb1, fb1)), _mm512_load_ps(ww + i + 16), acc1);
+        }
+        return _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+#else
+        float out = 0.0f;
+        for (int i = 0; i < V15_SPEC_H; ++i) {
+            float fw = float(fr->hw[i]), fb = float(fr->hb[i]);
+            out += (fw * fw - fb * fb) * ww[i];
+        }
+        return out;
+#endif
+    }
+
     bool load(std::ifstream& f, uint32_t ver = 8) {
         active = false;
         has_bilin = false;
@@ -494,6 +614,9 @@ struct V8Network {
         v14_sp_w.clear();
         v14_pp_w.clear();
         v14_scale_w.fill(0.0f);
+        has_v15_spec = false;
+        v15_spec_u.clear();
+        v15_spec_w.clear();
         n_out_buckets = 16;
         has_v11_extra = 0;
         off_v11 = 0;
@@ -639,7 +762,7 @@ struct V8Network {
                 f.clear();
             }
         }
-        if (ver == 14) {
+        if (ver >= 14) {
             uint32_t r14 = 0, d14 = 0, sp14 = 0, pp14 = 0, sc14 = 0;
             if (f.read(reinterpret_cast<char*>(&r14), 4) && f.read(reinterpret_cast<char*>(&d14), 4)
              && f.read(reinterpret_cast<char*>(&sp14), 4) && f.read(reinterpret_cast<char*>(&pp14), 4)
@@ -662,6 +785,20 @@ struct V8Network {
                 f.clear();
             }
         }
+        if (ver >= 15 && has_v14) {
+            uint32_t sh = 0, sr = 0;
+            if (f.read(reinterpret_cast<char*>(&sh), 4) && f.read(reinterpret_cast<char*>(&sr), 4)) {
+                if (sh == V15_SPEC_H && sr == V14_REGIMES) {
+                    v15_spec_u.resize(size_t(768) * V15_SPEC_H);
+                    v15_spec_w.resize(size_t(V14_REGIMES) * V15_SPEC_H);
+                    f.read(reinterpret_cast<char*>(v15_spec_u.data()), v15_spec_u.size() * sizeof(int16_t));
+                    f.read(reinterpret_cast<char*>(v15_spec_w.data()), v15_spec_w.size() * sizeof(float));
+                    has_v15_spec = true;
+                }
+            } else {
+                f.clear();
+            }
+        }
 
         if (!f) return false;
         build_runtime_tables();
@@ -674,7 +811,7 @@ struct V8Network {
         if (!f) return false;
         const char magic[4] = {'B', 'S', 'N', 'N'};
         const bool is_v11 = (n_out_buckets == 32 || has_v11_extra != 0 || bilin_regimes == 8);
-        const uint32_t ver = has_v14 ? 14 : (has_moe ? 13 : (has_v12 ? 12 : (is_v11 ? 11 : ((has_bilin && has_doubt) ? 10 : (has_bilin ? 9 : 8)))));
+        const uint32_t ver = (has_v14 && has_v15_spec) ? 15 : (has_v14 ? 14 : (has_moe ? 13 : (has_v12 ? 12 : (is_v11 ? 11 : ((has_bilin && has_doubt) ? 10 : (has_bilin ? 9 : 8))))));
         f.write(magic, 4);
         f.write(reinterpret_cast<const char*>(&ver), 4);
 
@@ -779,6 +916,13 @@ struct V8Network {
             f.write(reinterpret_cast<const char*>(v14_sp_w.data()),    v14_sp_w.size()    * sizeof(int16_t));
             f.write(reinterpret_cast<const char*>(v14_pp_w.data()),    v14_pp_w.size()    * sizeof(int16_t));
             f.write(reinterpret_cast<const char*>(v14_scale_w.data()), V14_SCALE_DIM      * sizeof(float));
+            if (has_v15_spec) {
+                uint32_t sh = V15_SPEC_H, sr = V14_REGIMES;
+                f.write(reinterpret_cast<const char*>(&sh), 4);
+                f.write(reinterpret_cast<const char*>(&sr), 4);
+                f.write(reinterpret_cast<const char*>(v15_spec_u.data()), v15_spec_u.size() * sizeof(int16_t));
+                f.write(reinterpret_cast<const char*>(v15_spec_w.data()), v15_spec_w.size() * sizeof(float));
+            }
         }
         return bool(f);
     }
@@ -2583,7 +2727,8 @@ struct V8Network {
 
     // Ultra-fast inference (~115 ns full with compact_th + incremental AVX-512/AVX2 HalfKP-32!)
     float forward_fast_cached(const uint64_t* active_bits, std::vector<Sub0CacheEntry>& cache,
-                              const V8HkpFrame* hkp_fr = nullptr, float* doubt_out = nullptr) const {
+                              const V8HkpFrame* hkp_fr = nullptr, float* doubt_out = nullptr,
+                              const V15SpecFrame* spec_fr = nullptr) const {
         if (doubt_out != nullptr) *doubt_out = 50.0f;
         const uint64_t p0 = active_bits[0],  p1 = active_bits[1],  p2 = active_bits[2],
                        p3 = active_bits[3],  p4 = active_bits[4],  p5 = active_bits[5];
@@ -2966,7 +3111,11 @@ struct V8Network {
                                             w_occ, b_occ, occ, w_all, b_all, w_dbl, b_dbl, za, zb)
                      + static_cast<float>(pp_i32) * (1.0f / V12_SCALE);
             const float pred = score + std::clamp(s2, -450.0f, 450.0f);
-            score = pred * compute_v14_draw_scale(active_bits, cw, cb, aux, pred);
+            const float draw_sc = compute_v14_draw_scale(active_bits, cw, cb, aux, pred);
+            score = pred * draw_sc;
+            if (has_v15_spec) {
+                score += std::clamp(eval_v15_spec_avx512(reg8, active_bits, spec_fr), -260.0f, 260.0f) * draw_sc;
+            }
         } else if (has_bilin) {
             constexpr float inv_s = 1.0f / static_cast<float>(V8_SCALE);
             alignas(64) float za[64], zb[64];

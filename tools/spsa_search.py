@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """
-Zero-Backprop SPSA (Simultaneous Perturbation Stochastic Approximation) Search Tuner
-for Penfield (BrainSurgeryNN). Pure derivative-free black-box game-playing optimization.
+Zero-Backprop High-LR SPSA (Simultaneous Perturbation Stochastic Approximation)
+33-Parameter Search + Doubt + Time-Management Tuner for Penfield (BrainSurgeryNN).
+Pure derivative-free black-box game-playing optimization (ZERO backprop).
 """
 import argparse
+import json
 import math
 import random
 import re
@@ -14,38 +16,61 @@ FASTCHESS = r"C:\workspace\sf-lab\bin\fastchess_bin\fastchess-windows-x86-64\fas
 BOOK      = r"C:\workspace\sf-lab\data\books\UHO_Lichess_4852_v1.epd"
 
 # (name, init_val, min_val, max_val, c_step, r_rate)
+# Initialized from Penfield v15.0 SPSA winners; recalibrated for v17.2 (bsnn v12 + Cholesky Doubt)!
 PARAMS = [
-    ("lmr_base",       85.0,   30.0,  160.0,  12.0,  0.12),
-    ("lmr_div",       165.0,  100.0,  280.0,  18.0,  0.12),
-    ("lmr_cut",      1536.0,  512.0, 2560.0, 220.0,  0.12),
-    ("lmr_hist_div",   10.0,    4.0,   24.0,   2.5,  0.12),
-    ("rfp_mult",       58.0,   28.0,  110.0,   8.0,  0.12),
-    ("rfp_imp",        18.0,    0.0,   45.0,   5.0,  0.12),
-    ("razor_mult",    190.0,  100.0,  360.0,  28.0,  0.12),
-    ("nmp_eval_div",  140.0,   60.0,  280.0,  24.0,  0.12),
-    ("fp_mult",        65.0,   25.0,  130.0,  10.0,  0.12),
-    ("fp_base",        75.0,   10.0,  180.0,  18.0,  0.12),
-    ("see_q_mult",     20.0,    8.0,   45.0,   4.0,  0.12),
-    ("probcut_margin",165.0,   80.0,  280.0,  22.0,  0.12),
-    ("qs_futility",   115.0,   40.0,  220.0,  18.0,  0.12),
-    ("qs_delta",      140.0,   60.0,  260.0,  22.0,  0.12),
-    ("lazy_qs",       300.0,  150.0,  550.0,  40.0,  0.12),
-    ("lazy_nm",       340.0,  160.0,  600.0,  45.0,  0.12),
-    ("corr_scale",    256.0,  100.0,  450.0,  32.0,  0.12),
-    ("asp_delta",      14.0,    6.0,   32.0,   3.0,  0.12),
+    ("lmr_base",        71.0,    25.0,  160.0,  12.0,  0.40),
+    ("lmr_div",        188.0,   100.0,  320.0,  20.0,  0.40),
+    ("lmr_cut",        972.0,   256.0, 2400.0, 200.0,  0.40),
+    ("lmr_hist_div",    10.0,     4.0,   28.0,   2.2,  0.40),
+    ("lmr_not_imp",   1001.0,   256.0, 2200.0, 180.0,  0.40),
+    ("lmr_tt_cap",     956.0,   128.0, 1800.0, 180.0,  0.40),
+    ("lmr_ttpv",       960.0,   256.0, 2200.0, 180.0,  0.40),
+    ("rfp_mult",        49.0,    25.0,  120.0,   8.0,  0.40),
+    ("rfp_imp",         19.0,     0.0,   50.0,   5.0,  0.40),
+    ("rfp_doubt",        0.0,   -60.0,  180.0,  22.0,  0.40),
+    ("razor_mult",     180.0,    90.0,  380.0,  28.0,  0.40),
+    ("razor_doubt",      5.0,   -60.0,  220.0,  25.0,  0.40),
+    ("nmp_eval_div",   140.0,    60.0,  300.0,  24.0,  0.40),
+    ("nm_near_beta",    25.0,     0.0,  160.0,  22.0,  0.40),
+    ("fp_mult",         73.0,    25.0,  140.0,  10.0,  0.40),
+    ("fp_base",         92.0,    10.0,  200.0,  18.0,  0.40),
+    ("fp_doubt",         4.0,   -60.0,  180.0,  22.0,  0.40),
+    ("lmr_doubt",       27.0,   -60.0,  150.0,  20.0,  0.40),
+    ("qs_doubt",        11.0,   -60.0,  150.0,  18.0,  0.40),
+    ("lmp_base",         5.0,     1.0,   10.0,   1.2,  0.38),
+    ("hist_prune_mult",2411.0,  500.0, 5000.0, 380.0,  0.40),
+    ("see_q_mult",      21.0,     6.0,   50.0,   4.0,  0.40),
+    ("see_bad_cap",     75.0,    25.0,  160.0,  12.0,  0.40),
+    ("probcut_margin", 167.0,    70.0,  300.0,  22.0,  0.40),
+    ("qs_futility",    129.0,    35.0,  240.0,  18.0,  0.40),
+    ("qs_delta",       149.0,    55.0,  280.0,  22.0,  0.40),
+    ("lazy_qs",        398.0,   200.0,  750.0,  45.0,  0.40),
+    ("lazy_nm",        483.0,   200.0,  750.0,  50.0,  0.40),
+    ("corr_scale",     285.0,    90.0,  460.0,  32.0,  0.40),
+    ("asp_delta",       17.0,     6.0,   32.0,   2.8,  0.40),
+    ("threat_retreat",   6.0,     0.0,   14.0,   1.4,  0.38),
+    ("sing_margin",     19.0,    10.0,   40.0,   3.2,  0.40),
+    ("tm_base_div",     29.0,    15.0,   40.0,   2.8,  0.38),
+    ("tm_inc_pct",      58.0,    30.0,  100.0,   7.0,  0.38),
 ]
 
 
-def run_match(exe: str, p_plus: dict, p_minus: dict, rounds: int, tc: str, conc: int) -> tuple[int, int, int]:
-    cmd = [FASTCHESS, "-engine", f"cmd={exe}", "name=Plus"]
+def run_match(exe: str, brain: str, p_plus: dict, p_minus: dict, rounds: int, tc: str, conc: int, srand: int) -> tuple[int, int, int]:
+    cmd = [FASTCHESS, "-srand", str(srand), "-engine", f"cmd={exe}", "name=Plus"]
+    if brain:
+        cmd.append(f"args=--brain {brain}")
     for k, v in p_plus.items():
         cmd.append(f"option.{k}={int(round(v))}")
     cmd += ["-engine", f"cmd={exe}", "name=Minus"]
+    if brain:
+        cmd.append(f"args=--brain {brain}")
     for k, v in p_minus.items():
         cmd.append(f"option.{k}={int(round(v))}")
     cmd += [
         "-each", f"tc={tc}", "option.Hash=32", "option.Threads=1",
-        "-openings", f"file={BOOK}", "format=epd", "order=random",
+        "-openings", f"file={BOOK}", "format=epd", "order=random", "plies=16",
+        "-resign", "movecount=4", "score=600",
+        "-draw", "movenumber=40", "movecount=8", "score=10",
         "-rounds", str(rounds), "-repeat", "-concurrency", str(conc), "-recover",
     ]
     res = subprocess.run(cmd, text=True, capture_output=True)
@@ -59,24 +84,34 @@ def run_match(exe: str, p_plus: dict, p_minus: dict, rounds: int, tc: str, conc:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", required=True)
-    ap.add_argument("--iters", type=int, default=30)
+    ap.add_argument("--brain", default="")
+    ap.add_argument("--iters", type=int, default=100)
     ap.add_argument("--rounds", type=int, default=20, help="paired rounds per iter (2*rounds games)")
-    ap.add_argument("--tc", default="0.6+0.015")
+    ap.add_argument("--tc", default="0.5+0.012")
     ap.add_argument("--concurrency", type=int, default=8)
-    ap.add_argument("--seed", type=int, default=2026)
+    ap.add_argument("--seed", type=int, default=20261229)
     ap.add_argument("--log", default="spsa_log.txt")
+    ap.add_argument("--out_json", default="spsa_params.json")
+    ap.add_argument("--resume", default="")
     args = ap.parse_args()
 
     rng = random.Random(args.seed)
     theta = {p[0]: p[1] for p in PARAMS}
-    A = 8.0
+    start_iter = 0
+    if args.resume:
+        with open(args.resume, "r") as rf:
+            st = json.load(rf)
+            theta.update(st["theta"])
+            start_iter = int(st.get("iter", 0))
+    A = max(10.0, 0.1 * args.iters)
     t0 = time.time()
 
-    with open(args.log, "w") as lf:
-        lf.write("Zero-Backprop SPSA Search Calibration\n")
-        for it in range(args.iters):
+    with open(args.log, "a" if args.resume else "w") as lf:
+        if not args.resume:
+            lf.write(f"Zero-Backprop 33-Param SPSA Search Calibration ({args.iters} iters, {2*args.rounds}g/iter, tc={args.tc})\n")
+        for it in range(start_iter, args.iters):
             ck_scale = 1.0 / ((it + 1) ** 0.101)
-            ak_scale = 1.0 / ((it + 1 + A) ** 0.602) * ((1.0 + A) ** 0.602)
+            ak_scale = ((1.0 + A) ** 0.602) / ((it + 1 + A) ** 0.602)
             delta = {}
             p_plus, p_minus = {}, {}
             for name, _, lo, hi, c0, _ in PARAMS:
@@ -86,23 +121,28 @@ def main():
                 p_plus[name]  = min(hi, max(lo, theta[name] + c * d))
                 p_minus[name] = min(hi, max(lo, theta[name] - c * d))
 
-            w, l, dr = run_match(args.exe, p_plus, p_minus, args.rounds, args.tc, args.concurrency)
+            srand = rng.randint(1, 2_000_000_000)
+            w, l, dr = run_match(args.exe, args.brain, p_plus, p_minus, args.rounds, args.tc, args.concurrency, srand)
             tot = max(1, w + l + dr)
             score_diff = (w - l) / tot  # in [-1, +1]
 
             for name, _, lo, hi, c0, r0 in PARAMS:
-                c = max(1.0, c0 * ck_scale)
-                step = (r0 * c0 * ak_scale) * score_diff * delta[name] * 2.5
+                step = (r0 * c0 * ak_scale) * score_diff * delta[name] * 2.0
                 theta[name] = min(hi, max(lo, theta[name] + step))
 
             el = time.time() - t0
-            msg = (f"Iter {it+1:2d}/{args.iters} [{el:5.0f}s] | +{w} -{l} ={dr} (diff={score_diff:+.3f}) | "
+            msg = (f"Iter {it+1:3d}/{args.iters} [{el:5.0f}s] | +{w:2d} -{l:2d} ={dr:2d} (diff={score_diff:+.3f}) | "
                    f"lmr={theta['lmr_base']:.0f}/{theta['lmr_div']:.0f}/{theta['lmr_cut']:.0f} "
-                   f"rfp={theta['rfp_mult']:.0f}/{theta['rfp_imp']:.0f} fp={theta['fp_mult']:.0f}/{theta['fp_base']:.0f} "
-                   f"qs={theta['qs_futility']:.0f}/{theta['qs_delta']:.0f} corr={theta['corr_scale']:.0f} lazy={theta['lazy_qs']:.0f}/{theta['lazy_nm']:.0f}")
+                   f"rfp={theta['rfp_mult']:.0f}/{theta['rfp_imp']:.0f}/d{theta['rfp_doubt']:.0f} "
+                   f"nmnb={theta['nm_near_beta']:.0f} "
+                   f"lmrd={theta['lmr_doubt']:.0f} qs={theta['qs_futility']:.0f}/{theta['qs_delta']:.0f} "
+                   f"corr={theta['corr_scale']:.0f} tr={theta['threat_retreat']:.1f} tm={theta['tm_base_div']:.0f}/{theta['tm_inc_pct']:.0f}")
             print(msg, flush=True)
             lf.write(msg + "\n")
             lf.flush()
+            if (it + 1) % 5 == 0 or (it + 1) == args.iters:
+                with open(args.out_json, "w") as jf:
+                    json.dump({"iter": it + 1, "theta": {k: round(v, 2) for k, v in theta.items()}}, jf, indent=2)
 
         print("\n=== FINAL TUNED SEARCH PARAMS ===")
         lf.write("\n=== FINAL TUNED SEARCH PARAMS ===\n")

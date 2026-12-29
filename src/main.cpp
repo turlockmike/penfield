@@ -150,30 +150,46 @@ int main(int argc, char** argv) {
         if (cmd.empty()) continue;
 
         if (cmd == "uci") {
-            std::cout << "id name Penfield 13.0 (Zero Backprop NN)\n";
+            std::cout << "id name Penfield 16.0 (Zero Backprop NN)\n";
             std::cout << "id author Hand-Wired Weights (Zero Backprop)\n";
             std::cout << "option name Hash type spin default 64 min 1 max 1024\n";
             std::cout << "option name Threads type spin default 1 min 1 max 16\n";
-            std::cout << "option name lmr_base type spin default 68 min 20 max 200\n";
-            std::cout << "option name lmr_div type spin default 205 min 80 max 350\n";
-            std::cout << "option name lmr_cut type spin default 1024 min 0 max 3072\n";
-            std::cout << "option name lmr_hist_div type spin default 12 min 3 max 32\n";
-            std::cout << "option name rfp_mult type spin default 62 min 20 max 140\n";
-            std::cout << "option name rfp_imp type spin default 18 min 0 max 60\n";
-            std::cout << "option name razor_mult type spin default 190 min 80 max 450\n";
+            std::cout << "option name lmr_base type spin default 71 min 20 max 200\n";
+            std::cout << "option name lmr_div type spin default 188 min 80 max 350\n";
+            std::cout << "option name lmr_cut type spin default 972 min 0 max 3072\n";
+            std::cout << "option name lmr_hist_div type spin default 10 min 3 max 32\n";
+            std::cout << "option name lmr_not_imp type spin default 1001 min 0 max 2560\n";
+            std::cout << "option name lmr_tt_cap type spin default 956 min 0 max 2048\n";
+            std::cout << "option name lmr_ttpv type spin default 960 min 0 max 2560\n";
+            std::cout << "option name rfp_mult type spin default 49 min 20 max 140\n";
+            std::cout << "option name rfp_imp type spin default 19 min 0 max 60\n";
+            std::cout << "option name rfp_doubt type spin default 0 min -100 max 250\n";
+            std::cout << "option name razor_mult type spin default 180 min 80 max 450\n";
+            std::cout << "option name razor_doubt type spin default 5 min -100 max 300\n";
             std::cout << "option name nmp_base type spin default 3 min 2 max 6\n";
             std::cout << "option name nmp_div type spin default 3 min 2 max 8\n";
             std::cout << "option name nmp_eval_div type spin default 140 min 50 max 350\n";
-            std::cout << "option name fp_mult type spin default 72 min 20 max 160\n";
-            std::cout << "option name fp_base type spin default 85 min 0 max 250\n";
-            std::cout << "option name see_q_mult type spin default 22 min 5 max 60\n";
-            std::cout << "option name probcut_margin type spin default 165 min 60 max 350\n";
-            std::cout << "option name qs_futility type spin default 115 min 30 max 300\n";
-            std::cout << "option name qs_delta type spin default 140 min 50 max 350\n";
-            std::cout << "option name lazy_qs type spin default 420 min 120 max 800\n";
-            std::cout << "option name lazy_nm type spin default 450 min 120 max 800\n";
-            std::cout << "option name corr_scale type spin default 256 min 80 max 512\n";
-            std::cout << "option name asp_delta type spin default 14 min 6 max 40\n";
+            std::cout << "option name fp_mult type spin default 73 min 20 max 160\n";
+            std::cout << "option name fp_base type spin default 92 min 0 max 250\n";
+            std::cout << "option name fp_doubt type spin default 4 min -100 max 250\n";
+            std::cout << "option name lmr_doubt type spin default 27 min -100 max 200\n";
+            std::cout << "option name qs_doubt type spin default 11 min -100 max 200\n";
+            std::cout << "option name lmp_base type spin default 5 min 1 max 10\n";
+            std::cout << "option name hist_prune_mult type spin default 2411 min 400 max 6000\n";
+            std::cout << "option name see_q_mult type spin default 21 min 5 max 60\n";
+            std::cout << "option name see_bad_cap type spin default 75 min 20 max 180\n";
+            std::cout << "option name probcut_margin type spin default 167 min 60 max 350\n";
+            std::cout << "option name qs_futility type spin default 129 min 30 max 300\n";
+            std::cout << "option name qs_delta type spin default 149 min 50 max 350\n";
+            std::cout << "option name lazy_qs type spin default 398 min 120 max 800\n";
+            std::cout << "option name lazy_nm type spin default 483 min 120 max 800\n";
+            std::cout << "option name corr_scale type spin default 285 min 80 max 512\n";
+            std::cout << "option name asp_delta type spin default 17 min 6 max 40\n";
+            std::cout << "option name threat_retreat type spin default 6 min 0 max 16\n";
+            std::cout << "option name sing_margin type spin default 19 min 8 max 45\n";
+            std::cout << "option name nm_near_beta type spin default 0 min 0 max 200\n";
+            std::cout << "option name tm_base_div type spin default 29 min 14 max 40\n";
+            std::cout << "option name tm_inc_pct type spin default 58 min 30 max 100\n";
             std::cout << "uciok" << std::endl;
         } else if (cmd == "isready") {
             std::cout << "readyok" << std::endl;
@@ -195,15 +211,26 @@ int main(int argc, char** argv) {
                 else if (name == "lmr_div")    { searcher.sp.lmr_div = v; searcher.rebuild_lmr(); }
                 else if (name == "lmr_cut")    searcher.sp.lmr_cut = v;
                 else if (name == "lmr_hist_div") searcher.sp.lmr_hist_div = v;
+                else if (name == "lmr_not_imp") searcher.sp.lmr_not_imp = v;
+                else if (name == "lmr_tt_cap") searcher.sp.lmr_tt_cap = v;
+                else if (name == "lmr_ttpv") searcher.sp.lmr_ttpv = v;
                 else if (name == "rfp_mult")   searcher.sp.rfp_mult = v;
                 else if (name == "rfp_imp")    searcher.sp.rfp_imp = v;
+                else if (name == "rfp_doubt")  searcher.sp.rfp_doubt = v;
                 else if (name == "razor_mult") searcher.sp.razor_mult = v;
+                else if (name == "razor_doubt") searcher.sp.razor_doubt = v;
                 else if (name == "nmp_base")   searcher.sp.nmp_base = v;
                 else if (name == "nmp_div")    searcher.sp.nmp_div = v;
                 else if (name == "nmp_eval_div") searcher.sp.nmp_eval_div = v;
                 else if (name == "fp_mult")    searcher.sp.fp_mult = v;
                 else if (name == "fp_base")    searcher.sp.fp_base = v;
+                else if (name == "fp_doubt")   searcher.sp.fp_doubt = v;
+                else if (name == "lmr_doubt")  searcher.sp.lmr_doubt = v;
+                else if (name == "qs_doubt")   searcher.sp.qs_doubt = v;
+                else if (name == "lmp_base")   searcher.sp.lmp_base = v;
+                else if (name == "hist_prune_mult") searcher.sp.hist_prune_mult = v;
                 else if (name == "see_q_mult") searcher.sp.see_q_mult = v;
+                else if (name == "see_bad_cap") searcher.sp.see_bad_cap = v;
                 else if (name == "probcut_margin") searcher.sp.probcut_margin = v;
                 else if (name == "qs_futility") searcher.sp.qs_futility = v;
                 else if (name == "qs_delta")   searcher.sp.qs_delta = v;
@@ -211,6 +238,11 @@ int main(int argc, char** argv) {
                 else if (name == "lazy_nm")    searcher.sp.lazy_nm = v;
                 else if (name == "corr_scale") searcher.sp.corr_scale = v;
                 else if (name == "asp_delta")  searcher.sp.asp_delta = v;
+                else if (name == "threat_retreat") searcher.sp.threat_retreat = v;
+                else if (name == "sing_margin") searcher.sp.sing_margin = v;
+                else if (name == "nm_near_beta") searcher.sp.nm_near_beta = v;
+                else if (name == "tm_base_div") searcher.sp.tm_base_div = v;
+                else if (name == "tm_inc_pct") searcher.sp.tm_inc_pct = v;
             }
         } else if (cmd == "ucinewgame") {
             searcher.tt.clear();
@@ -263,8 +295,8 @@ int main(int argc, char** argv) {
             } else if (!lim.infinite && (wtime > 0 || btime > 0)) {
                 int64_t rem = (board.side == WHITE) ? wtime : btime;
                 int64_t inc = (board.side == WHITE) ? winc  : binc;
-                int64_t div = (movestogo > 0) ? (movestogo + 2) : 24;
-                int64_t target = rem / div + (inc * 3) / 4;
+                int64_t div = (movestogo > 0) ? (movestogo + 2) : std::max(10, searcher.sp.tm_base_div);
+                int64_t target = rem / div + (inc * std::clamp(searcher.sp.tm_inc_pct, 20, 100)) / 100;
                 int64_t max_safe = std::max<int64_t>(8, rem / 3 - 25);
                 lim.soft_ms = std::clamp<int64_t>(target, 8, max_safe);
                 lim.hard_ms = std::clamp<int64_t>(target * 3, 12, std::max<int64_t>(12, rem / 2 - 30));

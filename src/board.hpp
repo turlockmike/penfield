@@ -1129,6 +1129,12 @@ public:
         return (side == WHITE) ? cp : -cp;
     }
 
+    inline int evaluate_stm_with_doubt(int& doubt_out) const {
+        float white_cp = nn->forward_with_doubt(doubt_out);
+        int cp = static_cast<int>(std::lround(white_cp));
+        return (side == WHITE) ? cp : -cp;
+    }
+
     // Two-Stage Cascaded Early-Exit NN Eval: runs ~4ns Stage-1 head first;
     // sets used_fast=true on early exit so caller never caches coarse eval in TT!
     inline int evaluate_stm_lazy(int alpha, int beta, int margin, bool& used_fast) const {

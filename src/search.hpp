@@ -194,6 +194,7 @@ struct SearchLimits {
 
 struct SearchStack {
     int static_eval = NO_EVAL;
+    int doubt = 60;
     Move move = MOVE_NONE;
     Move excluded_move = MOVE_NONE;
     Move killers[2]{};
@@ -225,8 +226,8 @@ struct WorkerData {
     Move countermove[12][64]{};
     std::vector<int16_t> cont_hist;
 
-    // 16K Per-Thread Zobrist Eval Cache (256 KB, L2-resident!)
-    struct EvalCacheEntry { uint64_t key = 0; int16_t eval = NO_EVAL; };
+    // 16K Per-Thread Zobrist Eval + Doubt Cache (256 KB, L2-resident! Zero extra RAM vs 16-byte padded entry!)
+    struct EvalCacheEntry { uint64_t key = 0; int16_t eval = NO_EVAL; uint16_t doubt = 60; };
     static constexpr size_t ECACHE_SIZE = 16384;
     static constexpr size_t ECACHE_MASK = ECACHE_SIZE - 1;
     std::vector<EvalCacheEntry> eval_cache;
@@ -336,26 +337,42 @@ struct WorkerData {
 };
 
 struct SearchParams {
-    int lmr_base        = 68;   // /100 -> 0.68 (Stockfish/Berserk calibrated — no over-reduction!)
-    int lmr_div         = 205;  // /100 -> 2.05
-    int lmr_cut         = 1024; // non-tt_pv cut-node reduction
-    int lmr_hist_div    = 12;   // quiet history LMR divisor
-    int rfp_mult        = 62;
-    int rfp_imp         = 18;
-    int razor_mult      = 190;
+    int lmr_base        = 71;   // /100 -> 0.71 (SPSA v15.0 tuned on 4,000 games)
+    int lmr_div         = 188;  // /100 -> 1.88
+    int lmr_cut         = 972;  // non-tt_pv cut-node reduction
+    int lmr_hist_div    = 10;   // quiet history LMR divisor
+    int lmr_not_imp     = 1001; // !improving LMR penalty
+    int lmr_tt_cap      = 956;  // tt_capture LMR penalty
+    int lmr_ttpv        = 960;  // tt_pv LMR reduction bonus
+    int rfp_mult        = 49;   // matches Penfield 0.70x eval scale (~70 SF-cp/ply!)
+    int rfp_imp         = 19;
+    int rfp_doubt       = 0;    // SPSA found -5 (noise near 0 -> clean 0)
+    int razor_mult      = 180;
+    int razor_doubt     = 5;
     int nmp_base        = 3;
     int nmp_div         = 3;
     int nmp_eval_div    = 140;
-    int fp_mult         = 72;
-    int fp_base         = 85;
-    int see_q_mult      = 22;
-    int probcut_margin  = 165;
-    int qs_futility     = 115;
-    int qs_delta        = 140;
-    int lazy_qs         = 420;
-    int lazy_nm         = 450;
-    int corr_scale      = 256;  // divisor for corr_adjustment (smaller = stronger corrhist!)
-    int asp_delta       = 14;
+    int fp_mult         = 73;
+    int fp_base         = 92;
+    int fp_doubt        = 4;
+    int lmr_doubt       = 27;   // Zero-Backprop Doubt head -> less LMR on uncertain/tactical nodes!
+    int qs_doubt        = 11;   // Zero-Backprop Doubt head -> wider QS futility on uncertain nodes!
+    int lmp_base        = 5;    // base quiet count in LMP (lmp_base + depth*depth)
+    int hist_prune_mult = 2411; // history leaf pruning threshold per lmr_depth
+    int see_q_mult      = 21;
+    int see_bad_cap     = 75;   // Stage-4 bad-capture SEE pruning multiplier per depth
+    int probcut_margin  = 167;
+    int qs_futility     = 129;
+    int qs_delta        = 149;
+    int lazy_qs         = 398;
+    int lazy_nm         = 483;
+    int corr_scale      = 285;  // divisor for corr_adjustment
+    int asp_delta       = 17;
+    int threat_retreat  = 6;    // Stage-3 ordering bonus multiplier for retreating attacked pieces
+    int sing_margin     = 19;   // singular search margin * depth / 10
+    int nm_near_beta    = 0;    // NMP fail-low near-beta 1-ply reduction margin (0 = off)
+    int tm_base_div     = 29;   // base time divisor
+    int tm_inc_pct      = 58;   // increment share (%)
 };
 
 class Searcher {
@@ -571,19 +588,34 @@ public:
         return th;
     }
 
-    inline int eval_cached(WorkerData& w, const Board& b, int alpha, int beta, int margin, bool allow_lazy, bool& used_fast) const {
+    inline int eval_cached(WorkerData& w, const Board& b, int alpha, int beta, int margin, bool allow_lazy, bool& used_fast, int& doubt_out) const {
         auto& ce = w.eval_cache[b.hash & WorkerData::ECACHE_MASK];
         if (ce.key == b.hash && ce.eval != NO_EVAL) {
             used_fast = false;
+            doubt_out = ce.doubt;
             return ce.eval;
         }
-        int raw = allow_lazy ? b.evaluate_stm_lazy(alpha, beta, margin, used_fast)
-                             : (used_fast = false, b.evaluate_stm());
-        if (!used_fast) {
-            ce.key = b.hash;
-            ce.eval = static_cast<int16_t>(raw);
+        if (allow_lazy && b.nn->net->has_fast_head) {
+            float fast_w = b.nn->forward_fast();
+            int fast_cp = static_cast<int>(std::lround(fast_w));
+            int fast_stm = (b.side == WHITE) ? fast_cp : -fast_cp;
+            if (fast_stm - margin >= beta || fast_stm + margin <= alpha) {
+                used_fast = true;
+                doubt_out = 60;
+                return fast_stm;
+            }
         }
+        used_fast = false;
+        int raw = b.evaluate_stm_with_doubt(doubt_out);
+        ce.key = b.hash;
+        ce.eval = static_cast<int16_t>(raw);
+        ce.doubt = static_cast<uint16_t>(std::clamp(doubt_out, 15, 220));
         return raw;
+    }
+
+    inline int lookup_cached_doubt(const WorkerData& w, U64 key) const {
+        const auto& ce = w.eval_cache[key & WorkerData::ECACHE_MASK];
+        return (ce.key == key && ce.eval != NO_EVAL) ? int(ce.doubt) : 60;
     }
 
     inline int quiet_history_score(const WorkerData& w, const Board& b, Move m, int ply, U64 enemy_threats) const {
@@ -665,14 +697,16 @@ public:
         int static_eval = NO_EVAL;
         int tt_static_eval = NO_EVAL;
         int best_score = -INF_SCORE;
+        int doubt = 60;
         if (!in_chk) {
             int raw_eval = NO_EVAL;
             if (tt_hit && tte.static_eval != NO_EVAL) {
                 raw_eval = tte.static_eval;
                 tt_static_eval = raw_eval;
+                doubt = lookup_cached_doubt(w, b.hash);
             } else {
                 bool used_fast = false;
-                raw_eval = eval_cached(w, b, alpha, beta, sp.lazy_qs, !pv_node, used_fast);
+                raw_eval = eval_cached(w, b, alpha, beta, sp.lazy_qs, !pv_node, used_fast, doubt);
                 tt_static_eval = used_fast ? NO_EVAL : raw_eval;
             }
             static_eval = std::clamp(raw_eval + w.corr_adjustment(b, ply, sp.corr_scale), -MATE_BOUND + 1, MATE_BOUND - 1);
@@ -685,6 +719,7 @@ public:
             }
             if (best_score > alpha) alpha = best_score;
         }
+        const int qs_fut_margin = std::max(30, sp.qs_futility + ((doubt - 75) * sp.qs_doubt) / 100);
 
         MoveList ml;
         b.generate_moves(ml, !in_chk);
@@ -713,7 +748,7 @@ public:
                 int att = b.pt_at(move_from(m));
                 if (!move_is_promo(m)) {
                     // QSearch Futility Pruning: skip equal/losing captures when far below alpha (stops combinatorial trade explosions!)
-                    if (static_eval + sp.qs_futility <= alpha && std::abs(alpha) < MATE_BOUND && see(b, m) <= 0 && !b.gives_check_fast(m)) continue;
+                    if (static_eval + qs_fut_margin <= alpha && std::abs(alpha) < MATE_BOUND && see(b, m) <= 0 && !b.gives_check_fast(m)) continue;
                     if (SEE_VAL[victim] < SEE_VAL[att] && see(b, m) < 0 && !b.gives_check_fast(m)) continue;
                 }
             }
@@ -828,14 +863,16 @@ public:
         int static_eval = NO_EVAL;
         int tt_static_eval = NO_EVAL;
         int eval = NO_EVAL;
+        int doubt = 60;
         if (!in_chk) {
             int raw_eval = NO_EVAL;
             if (tt_hit && tte.static_eval != NO_EVAL) {
                 raw_eval = tte.static_eval;
                 tt_static_eval = raw_eval;
+                doubt = lookup_cached_doubt(w, b.hash);
             } else {
                 bool used_fast = false;
-                raw_eval = eval_cached(w, b, alpha, beta, sp.lazy_nm, (!pv_node && depth < 5), used_fast);
+                raw_eval = eval_cached(w, b, alpha, beta, sp.lazy_nm, (!pv_node && depth < 5), used_fast, doubt);
                 tt_static_eval = used_fast ? NO_EVAL : raw_eval;
             }
             static_eval = std::clamp(raw_eval + w.corr_adjustment(b, ply, sp.corr_scale), -MATE_BOUND + 1, MATE_BOUND - 1);
@@ -848,6 +885,8 @@ public:
             }
         }
         w.ss[ply].static_eval = static_eval;
+        w.ss[ply].doubt = doubt;
+        const int d_dev = doubt - 75;
 
         // Eval-Delta Quiet History Update (rewards opponent's previous quiet move if it improved their eval!)
         if (ply >= 1 && !in_chk && w.ss[ply - 1].move != MOVE_NONE
@@ -868,15 +907,19 @@ public:
                 ? (static_eval > w.ss[ply - 2].static_eval)
                 : (ply >= 4 && w.ss[ply - 4].static_eval != NO_EVAL && static_eval > w.ss[ply - 4].static_eval));
 
-        // Razoring
-        if (!pv_node && !in_chk && excluded == MOVE_NONE && depth <= 3 && eval + sp.razor_mult * depth < alpha) {
-            int qsc = qsearch(w, b, alpha, beta, ply);
-            if (qsc < alpha) return qsc;
+        // Razoring (doubt-modulated)
+        if (!pv_node && !in_chk && excluded == MOVE_NONE && depth <= 3) {
+            int razor_margin = std::max(60, sp.razor_mult * depth + (d_dev * sp.razor_doubt) / 100);
+            if (eval + razor_margin < alpha) {
+                int qsc = qsearch(w, b, alpha, beta, ply);
+                if (qsc < alpha) return qsc;
+            }
         }
 
-        // Adaptive Reverse Futility Pruning (RFP up to depth 8 with fail-soft blend)
+        // Adaptive Reverse Futility Pruning (RFP up to depth 8, doubt-modulated + fail-soft blend)
         if (!pv_node && !in_chk && excluded == MOVE_NONE && depth <= 8 && std::abs(beta) < MATE_BOUND) {
-            int rfp_margin = sp.rfp_mult * depth - (improving ? sp.rfp_imp * depth : 0) + (tt_pv ? 18 : 0);
+            int rfp_margin = std::max(15, sp.rfp_mult * depth - (improving ? sp.rfp_imp * depth : 0)
+                                          + (tt_pv ? 18 : 0) + (d_dev * sp.rfp_doubt) / 100);
             if (eval - rfp_margin >= beta) {
                 return (eval + beta) / 2;
             }
@@ -901,6 +944,8 @@ public:
                 int vsc = negamax(w, b, depth - R, beta - 1, beta, ply, false, false);
                 if (stop_flag.load(std::memory_order_relaxed)) return 0;
                 if (vsc >= beta) return sc;
+            } else if (sp.nm_near_beta > 0 && depth >= 4 && sc >= beta - sp.nm_near_beta) {
+                --depth;
             }
         }
 
@@ -1032,7 +1077,16 @@ public:
                     if (!threats_computed) { enemy_threats = compute_enemy_threats(b); threats_computed = true; }
                     b.generate_quiets(quiets_ml);
                     for (int i = 0; i < quiets_ml.count; ++i) {
-                        quiet_scores[i] = quiet_history_score(w, b, quiets_ml.moves[i], ply, enemy_threats);
+                        Move qm = quiets_ml.moves[i];
+                        int qsc = quiet_history_score(w, b, qm, ply, enemy_threats);
+                        if (sp.threat_retreat > 0) {
+                            const int qf = move_from(qm), qt = move_to(qm), qpt = b.pt_at(qf);
+                            const bool tf = (enemy_threats & (1ULL << qf)) != 0;
+                            const bool tt_ = (enemy_threats & (1ULL << qt)) != 0;
+                            if (tf && !tt_) qsc += SEE_VAL[qpt] * sp.threat_retreat;
+                            else if (!tf && tt_ && qpt >= KNIGHT) qsc -= (SEE_VAL[qpt] * sp.threat_retreat) / 2;
+                        }
+                        quiet_scores[i] = qsc;
                     }
                     quiets_generated = true;
                 }
@@ -1070,23 +1124,26 @@ public:
                 const int base_lmr = (lmr_table[std::min(depth, 63)][std::min(legal, 63)] + 512) / 1024;
                 const int lmr_depth = std::max(0, depth - base_lmr);
                 if (is_quiet) {
-                    int lmp_limit = (3 + depth * depth) / (improving ? 1 : 2);
+                    int lmp_limit = (sp.lmp_base + depth * depth) / (improving ? 1 : 2);
+                    if (best_score < static_eval - 110 || doubt >= 115) lmp_limit += 3; // Skipped-answers-to-threats guard!
                     if (!pv_node && !in_chk && depth <= 8 && legal >= lmp_limit) {
                         skip_quiets = true;
                         continue;
                     }
                     if (!pv_node && !in_chk && lmr_depth <= 8 && move_stage == 3) {
-                        int fp_margin = sp.fp_mult * lmr_depth + sp.fp_base + (improving ? 40 : 0) + std::clamp(move_hist_sc / 128, -80, 160);
+                        int fp_margin = sp.fp_mult * lmr_depth + sp.fp_base + (improving ? 40 : 0)
+                                      + (d_dev * sp.fp_doubt) / 100
+                                      + std::clamp(move_hist_sc / 128, -80, 160);
                         if (static_eval + fp_margin <= alpha) {
                             continue;
                         }
                     }
-                    if (!pv_node && !in_chk && lmr_depth <= 5 && move_stage == 3 && move_hist_sc < -2000 * lmr_depth) {
+                    if (!pv_node && !in_chk && lmr_depth <= 5 && move_stage == 3 && move_hist_sc < -sp.hist_prune_mult * lmr_depth) {
                         continue;
                     }
                     if (!pv_node && lmr_depth <= 7 && see(b, m) < -sp.see_q_mult * lmr_depth * lmr_depth && !b.gives_check_fast(m)) continue;
                 } else if (move_stage == 4) {
-                    if (!pv_node && depth <= 7 && move_hist_sc < -70 * depth && !b.gives_check_fast(m)) continue;
+                    if (!pv_node && depth <= 7 && move_hist_sc < -sp.see_bad_cap * depth && !b.gives_check_fast(m)) continue;
                 }
             }
 
@@ -1096,7 +1153,7 @@ public:
                 && tt_hit && tte.depth >= depth - 3
                 && (tte.flag() == TT_LOWER || tte.flag() == TT_EXACT)
                 && std::abs(tt_score) < MATE_BOUND) {
-                int se_beta = std::max(-MATE_BOUND, tt_score - 2 * depth);
+                int se_beta = std::max(-MATE_BOUND, tt_score - (sp.sing_margin * depth) / 10);
                 int se_depth = (depth - 1) / 2;
                 w.ss[ply].excluded_move = m;
                 int se_sc = negamax(w, b, se_depth, se_beta - 1, se_beta, ply, true, cut_node);
@@ -1141,16 +1198,19 @@ public:
                 if (depth >= 2 && legal >= (pv_node ? 3 : 2) && !in_chk) {
                     if (is_quiet) {
                         int r = lmr_table[std::min(depth, 63)][std::min(legal, 63)];
-                        if (tt_pv) r -= (tt_hit && tte.depth >= depth) ? 1536 : 1024;
+                        if (tt_pv) r -= (tt_hit && tte.depth >= depth) ? (sp.lmr_ttpv + 512) : sp.lmr_ttpv;
                         if (cut_node) r += tt_pv ? 1024 : sp.lmr_cut;
-                        if (!improving) r += 1024;
-                        if (tt_capture) r += 768;
+                        if (!improving) r += sp.lmr_not_imp;
+                        if (tt_capture) r += sp.lmr_tt_cap;
                         if (!tt_pv && !pv_node && static_eval + 120 < alpha) r += 512;
                         if (gives_chk) r -= 1024;
                         if (mate_threat) r -= 1024;
                         if (move_stage == 2) r -= 1024;
                         if (move_stage == 3) {
                             r -= std::clamp(move_hist_sc / std::max(3, sp.lmr_hist_div), -2560, 2560);
+                        }
+                        if (sp.lmr_doubt != 0) {
+                            r -= std::clamp((d_dev * sp.lmr_doubt) / 10, -512, 1024);
                         }
                         if (w.thread_id > 0) {
                             int m3 = w.thread_id % 3;
@@ -1263,7 +1323,7 @@ public:
             pv.push_back(root_best);
             made.push_back(root_best);
             for (int i = 1; i < max_len; ++i) {
-                if (b.is_repetition()) break;
+                if (b.halfmove >= 100 || b.is_repetition()) break;
                 TTDecoded e;
                 if (!tt.probe(b.hash, e) || e.best_move == MOVE_NONE) break;
                 Move m = e.best_move;

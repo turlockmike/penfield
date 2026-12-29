@@ -74,7 +74,7 @@ static inline void pos_to_ab(const chess::Position& pos, uint64_t ab[13]) {
     ab[12] = fl;
 }
 
-static bsnn::V8Network build_v8_skeleton_from_v7(const bsnn::V7Network& v7, bool compact_th = false) {
+static bsnn::V8Network build_v8_skeleton_from_v7(const bsnn::V7Network& v7, bool compact_th = false, bool v11_mode = false) {
     bsnn::V8Network v8;
     v8.kplane_a = v7.kplane_a;
     v8.kplane_b = v7.kplane_b;
@@ -83,6 +83,9 @@ static bsnn::V8Network build_v8_skeleton_from_v7(const bsnn::V7Network& v7, bool
     v8.sub0_in0 = v7.sub0_in0;
     v8.sub0_in1 = v7.sub0_in1;
     v8.compact_th = compact_th ? 1 : 0;
+    v8.n_out_buckets = v11_mode ? 32 : 16;
+    v8.has_v11_extra = v11_mode ? 1 : 0;
+    v8.bilin_regimes = v11_mode ? 8 : 4;
     std::memcpy(v8.kmap_a,  v7.kmap_a,  64);
     std::memcpy(v8.kflip_a, v7.kflip_a, 64);
     std::memcpy(v8.kmap_b,  v7.kmap_b,  64);
@@ -115,8 +118,9 @@ static bsnn::V8Network build_v8_skeleton_from_v7(const bsnn::V7Network& v7, bool
     v8.off_mob     = alloc(66);          // 9 + 14 + 15 + 28
     v8.off_shelter = alloc(48);          // 24 + 24
     v8.off_syn     = alloc(24);
+    v8.off_v11     = v11_mode ? alloc(bsnn::V11_EXTRA_FEATS) : next_f;
     v8.feats_per_bucket = next_f;
-    v8.weights.assign(size_t(bsnn::V8_OUT_BUCKETS) * next_f, 0);
+    v8.weights.assign(size_t(v8.n_out_buckets) * next_f, 0);
     v8.active = true;
     return v8;
 }
@@ -127,14 +131,15 @@ static Dataset load_dataset(
     size_t max_pos,
     size_t stride,
     double wdl_blend,
-    double score_scale)
+    double score_scale,
+    int tact_pct = 0)
 {
     Dataset ds;
     ds.rows.reserve(max_pos);
     ds.entries.reserve(max_pos * 105);
 
     binpack::CompressedTrainingDataEntryReader reader(path);
-    size_t scanned = 0, quiet_seen = 0;
+    size_t scanned = 0, seen_q = 0, seen_t = 0, kept_q = 0, kept_t = 0;
     std::vector<std::pair<uint32_t, int32_t>> tmp;
     tmp.reserve(192);
 
@@ -142,16 +147,23 @@ static Dataset load_dataset(
     while (reader.hasNext() && ds.rows.size() < max_pos) {
         auto e = reader.next();
         ++scanned;
-        if (e.ply < 8 || std::abs(int(e.score)) >= 29000 || e.isInCheck()
-            || e.isCapturingMove() || e.move.type == chess::MoveType::Promotion) continue;
-        ++quiet_seen;
-        // Keep full resolution on normal scores & <=8-piece endgames; downsample extreme >2500 MG blowouts so close-eval precision stays razor-sharp!
-        int pc_cnt_fast = e.pos.piecesBB().count();
-        if (std::abs(int(e.score)) > 2500 && pc_cnt_fast > 8) {
-            if ((quiet_seen % (stride * 12)) != 0) continue;
+        if (e.ply < 8 || std::abs(int(e.score)) >= 29000 || e.isInCheck()) continue;
+        const bool is_tact = e.isCapturingMove() || e.move.type == chess::MoveType::Promotion;
+        if (is_tact) {
+            if (tact_pct <= 0) continue;
+            ++seen_t;
+            if ((seen_t % stride) != 0) continue;
+            if (kept_t * size_t(100 - tact_pct) >= (kept_q + 1) * size_t(tact_pct)) continue;
         } else {
-            if ((quiet_seen % stride) != 0) continue;
+            ++seen_q;
+            int pc_cnt_fast = e.pos.piecesBB().count();
+            if (std::abs(int(e.score)) > 2500 && pc_cnt_fast > 8) {
+                if ((seen_q % (stride * 12)) != 0) continue;
+            } else {
+                if ((seen_q % stride) != 0) continue;
+            }
         }
+        int pc_cnt_fast = e.pos.piecesBB().count();
 
         RowMeta rm{};
         pos_to_ab(e.pos, rm.P);
@@ -192,10 +204,11 @@ static Dataset load_dataset(
         for (int k = 0; k < 4; ++k) { rm.mob_a[k] = int16_t(mob_a[k]); rm.mob_b[k] = int16_t(mob_b[k]); }
         rm.hang_a = int16_t(hang_a); rm.hang_b = int16_t(hang_b);
         rm.sh_a = int16_t(sh_a); rm.sh_b = int16_t(sh_b);
+        if (is_tact) ++kept_t; else ++kept_q;
         ds.rows.push_back(rm);
     }
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::cout << "Loaded " << ds.rows.size() << " quiet pos from " << path
+    std::cout << "Loaded " << ds.rows.size() << " pos (" << kept_q << " quiet, " << kept_t << " tact) from " << path
               << " (avg_nnz=" << std::fixed << std::setprecision(1)
               << (ds.rows.empty() ? 0.0 : double(ds.entries.size()) / ds.rows.size())
               << ") in " << std::setprecision(2) << sec << "s\n";
@@ -217,6 +230,8 @@ int main(int argc, char** argv) {
     double wdl_blend = 0.12;
     double score_scale = 100.0 / 208.0;
     bool compact_th = false;
+    bool v11_mode = false;
+    int tact_pct = 0;
     int T = std::max(1, int(std::thread::hardware_concurrency()));
 
     for (int i = 1; i < argc; ++i) {
@@ -228,7 +243,9 @@ int main(int argc, char** argv) {
         else if (a == "--trees" && i + 1 < argc) n_trees = std::stoi(argv[++i]);
         else if (a == "--wdl_blend" && i + 1 < argc) wdl_blend = std::stod(argv[++i]);
         else if (a == "--score_scale" && i + 1 < argc) score_scale = std::stod(argv[++i]);
+        else if (a == "--tact_pct" && i + 1 < argc) tact_pct = std::stoi(argv[++i]);
         else if (a == "--compact_th") compact_th = true;
+        else if (a == "--v11") v11_mode = true;
     }
 
     bsnn::NetworkWeights nw7;
@@ -236,17 +253,17 @@ int main(int argc, char** argv) {
         std::cerr << "Failed to load v7 skeleton: " << v7_skel << "\n";
         return 1;
     }
-    bsnn::V8Network v8 = build_v8_skeleton_from_v7(nw7.v7, compact_th);
+    bsnn::V8Network v8 = build_v8_skeleton_from_v7(nw7.v7, compact_th, v11_mode);
     const uint32_t F = v8.feats_per_bucket;
-    const int OB = bsnn::V8_OUT_BUCKETS;
+    const int OB = int(v8.n_out_buckets);
     const size_t NW = size_t(OB) * F;
 
     std::cout << "=== Penfield v8 Zero-Backprop 2-Stage Calibration ===\n";
     std::cout << "  Stage 1: " << F << " feats x " << OB << " regimes = " << NW << " weights\n";
     std::cout << "  Stage 2: " << n_trees << " symmetric Depth-6 Oblivious Step-Neuron Trees\n";
 
-    Dataset train = load_dataset(train_path, v8, n_train, stride, wdl_blend, score_scale);
-    Dataset val   = load_dataset(val_path, v8, n_val, 3, 0.0, score_scale);
+    Dataset train = load_dataset(train_path, v8, n_train, stride, wdl_blend, score_scale, tact_pct);
+    Dataset val   = load_dataset(val_path, v8, n_val, 3, 0.0, score_scale, 0);
 
     // Per-feature L2 & smoothness regularization (strong cross-regime smoothing keeps sparse 3-6 piece buckets rock-solid!)
     std::vector<double> reg_l2(F, 15.0), reg_sm(F, 150.0);
@@ -286,12 +303,14 @@ int main(int argc, char** argv) {
         for (int t = 0; t < T; ++t) for (size_t k = 0; k < NW; ++k) out[k] += tbuf[t][k];
         for (int b = 0; b < OB; ++b) {
             int sub = b & 7, opp = b ^ 8;
+            int wopp = (OB == 32) ? (b ^ 16) : -1;
             size_t base = size_t(b) * F, obase = size_t(opp) * F;
             for (uint32_t f = 0; f < F; ++f) {
                 double vb = v[base + f], sm = reg_sm[f];
                 double rv = reg_l2[f] * vb + 0.5 * sm * (vb - v[obase + f]);
                 if (sub > 0) rv += sm * (vb - v[base - F + f]);
                 if (sub < 7) rv += sm * (vb - v[base + F + f]);
+                if (wopp >= 0) rv += 1.2 * sm * (vb - v[size_t(wopp) * F + f]);
                 out[base + f] += rv;
             }
         }
@@ -353,7 +372,7 @@ int main(int argc, char** argv) {
             for (int t = 0; t < T; ++t) for (size_t k = 0; k < NW; ++k) { rhs[k] += tbuf[t][k]; diag_H[k] += dbuf[t][k]; }
             for (int b = 0; b < OB; ++b) {
                 int sub = b & 7;
-                double smm = ((sub > 0) ? 1.0 : 0.0) + ((sub < 7) ? 1.0 : 0.0) + 0.5;
+                double smm = ((sub > 0) ? 1.0 : 0.0) + ((sub < 7) ? 1.0 : 0.0) + 0.5 + ((OB == 32) ? 1.2 : 0.0);
                 for (uint32_t f = 0; f < F; ++f) diag_H[size_t(b)*F + f] += reg_l2[f] + smm * reg_sm[f];
             }
         }

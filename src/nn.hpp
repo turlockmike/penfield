@@ -521,7 +521,7 @@ struct NetworkWeights {
             has_fast_head = true;
             return v7.load(f);
         }
-        if (version == 8 || version == 9) {
+        if (version >= 8 && version <= 13) {
             num_inputs = 773;
             h1_i32 = h1_i8 = h1 = h2 = h1_i8_padded = 0;
             has_fast_head = true;
@@ -1097,6 +1097,17 @@ public:
         return au * eval_l2_right_only(j, h1p, a8, n32, step_end_g, tail_start);
     }
 
+    float forward_with_doubt(int& doubt_out) {
+        if (net->v8.active) {
+            float d = 50.0f;
+            float sc = net->v8.forward_fast_cached(active_bits, v8_cache, materialize_v8_hkp(), &d);
+            doubt_out = static_cast<int>(std::lround(d));
+            return sc;
+        }
+        doubt_out = 50;
+        return forward();
+    }
+
     float forward() {
         if (net->v8.active) return net->v8.forward_fast_cached(active_bits, v8_cache, materialize_v8_hkp());
         if (net->v7.active) return net->v7.forward_fast_cached(active_bits, v7_cache);
@@ -1395,7 +1406,7 @@ public:
                 V8Network::V8HkpFrame ref{};
                 net->v8.recompute_hkp_side_a(active_bits, ref);
                 net->v8.recompute_hkp_side_b(active_bits, ref);
-                for (int ob = 0; ob < V8_OUT_BUCKETS; ++ob) {
+                for (int ob = 0; ob < int(net->v8.n_out_buckets); ++ob) {
                     if (fr->a[ob] != ref.a[ob] || fr->b[ob] != ref.b[ob]) return false;
                 }
             }

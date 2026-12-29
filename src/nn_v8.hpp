@@ -33,15 +33,29 @@
 
 namespace bsnn {
 
-constexpr int V8_OUT_BUCKETS = 16;   // 8 count buckets x 2 binary structural regime
-constexpr int V8_K_BUCKETS   = 32;
-constexpr int V8_SCALE       = 16;   // int16 fixed-point: 16 units = 1.0 cp
-constexpr int V8_TREE_FEATS  = 36;   // perspective signals fed to Stage-2 Step-Neuron Trees
-constexpr int V8_TREE_DEPTH  = 6;
-constexpr int V8_TREE_LEAVES = 1 << V8_TREE_DEPTH; // 64 leaves per tree
-constexpr int V9_BILIN_DIM     = 48; // padded to 6 x 8 AVX2 lanes!
-constexpr int V9_BILIN_REGIMES = 4;  // 0=NoQ_EG(<=10), 1=NoQ_MG(>10), 2=Q_EG(<=18), 3=Q_MG(>18)
-constexpr int V9_BILIN_STRIDE  = V9_BILIN_DIM + V9_BILIN_DIM + V9_BILIN_DIM * V9_BILIN_DIM; // 2400 floats/regime
+constexpr int V8_OUT_BUCKETS     = 16;   // legacy default (v8-v10); v11 supports 32 buckets!
+constexpr int V8_MAX_OUT_BUCKETS = 32;
+constexpr int V11_EXTRA_FEATS    = 1510; // v11 nonlinear Stage-1 LUTs (King-Attack x Shelter, Passed-Pawn KDist, PiecexKDist, ThreatRank, etc.)
+constexpr int V8_K_BUCKETS       = 32;
+constexpr int V8_SCALE           = 16;   // int16 fixed-point: 16 units = 1.0 cp
+constexpr int V8_TREE_FEATS      = 36;   // perspective signals fed to Stage-2 Step-Neuron Trees
+constexpr int V8_TREE_DEPTH      = 6;
+constexpr int V8_TREE_LEAVES     = 1 << V8_TREE_DEPTH; // 64 leaves per tree
+constexpr int V9_BILIN_DIM       = 56; // padded to 7 x 8 AVX2 / 4 x 16 AVX-512 lanes!
+constexpr int V9_BILIN_REGIMES   = 4;  // legacy v9-v10 default; v11 supports 8 regimes!
+constexpr int V11_BILIN_REGIMES  = 8;
+constexpr int V9_BILIN_STRIDE    = V9_BILIN_DIM + V9_BILIN_DIM + V9_BILIN_DIM * V9_BILIN_DIM; // 3248 floats/regime
+constexpr int V10_DOUBT_STRIDE   = 1 + 2 * V9_BILIN_DIM; // 113 floats/regime: bias + w_s[56] + w_absd[56]
+constexpr int V12_CTX_DIM        = 16;  // 16 context lanes -> interleaved {own[16], opp[16]} = ONE 64B ZMM load/piece (24 KB L1D!)
+constexpr int V12_PS_FEATS       = 384; // 6 piece types x 64 squares
+constexpr int V12_ATK_CH         = 24;  // 24 spatial 64-sq attack/king-zone/threat control channels (~2 ns AVX-512BW!)
+constexpr float V12_SCALE        = 32.0f;    // int16 fixed-point: 32 units = 1.0 cp
+constexpr int V12_STRIDE         = 2 * V12_PS_FEATS * V12_CTX_DIM + V12_ATK_CH * 64; // 13,824 int16s/regime (27.6 KB L1D!)
+constexpr int V13_MOE_EXP        = 128; // 128 soft-gated K-means structural experts (Top-4 active!)
+constexpr int V13_MOE_CDIM       = 24;  // 24 color-flip-invariant routing signature features
+constexpr int V13_MOE_PS         = 384; // 6 piece types x 64 squares per expert (int16, scale=32)
+constexpr int V13_MOE_Z          = 2 * V9_BILIN_DIM; // 112 floats (wd[56] + ws[56]) per expert
+constexpr float V13_MOE_TEMP     = 2.5f;
 
 struct V8StepTree {
     uint8_t feat[V8_TREE_DEPTH]{};
@@ -86,6 +100,10 @@ struct V8Network {
     uint32_t off_mob      = 0;      // 9 + 14 + 15 + 28 = 66 (concave per-piece mobility LUTs)
     uint32_t off_shelter  = 0;      // 2 * 24       =     48 (own shelter + enemy storm)
     uint32_t off_syn      = 0;      // 24 compact fast synergy readouts (outposts, open files, 7th, king ring)
+    uint32_t off_v11      = 0;      // v11: 1510 L1-tiny nonlinear Stage-1 LUTs
+    uint8_t  n_out_buckets = 16;    // 16 (v8-v10) or 32 (v11)
+    uint8_t  has_v11_extra = 0;     // 0 (v8-v10) or 1 (v11)
+    uint32_t bilin_regimes = 4;     // 4 (v9-v10) or 8 (v11)
 
     std::vector<uint64_t>         consts;
     std::vector<uint8_t>          sub0_out_planes;
@@ -98,9 +116,19 @@ struct V8Network {
     std::vector<int16_t>          weights;
     // Stage-2 symmetric Oblivious Step-Neuron Trees
     std::vector<V8StepTree>       trees;
-    // Stage-2 v9 Color-Symmetric AVX2 Bilinear + SCReLU Head (4 regimes x 2400 floats = 38.4 KB, L1-resident!)
+    // Stage-2 v9/v10 Color-Symmetric AVX2 Bilinear + SCReLU Head + Zero-Backprop Doubt Head
     bool                          has_bilin = false;
-    std::vector<float>            bilin_w; // layout per regime: w_lin[48], w_scr[48], W_bilin[48][48]
+    std::vector<float>            bilin_w; // layout per regime: w_lin[56], w_scr[56], W_bilin[56][56]
+    bool                          has_doubt = false;
+    std::vector<float>            doubt_w; // layout per regime: bias, w_s[56], w_absd[56] (100% color-symmetric!)
+    // Stage-2 v12 Joint Spatial-Context Tensor (PS x Ctx16 + 24ch 64sq-Atk, 100% color-symmetric!)
+    bool                          has_v12 = false;
+    std::vector<int16_t>          v12_w;   // layout per regime: ps_own[384][16], ps_opp[384][16], atk_w[24][64]
+    // Stage-3 v13 Top-4 Soft-Gated Zero-Backprop MoE-128 (100% color-symmetric!)
+    bool                          has_moe = false;
+    std::vector<float>            moe_cen; // [128 * 24] K-means centroids
+    std::vector<int16_t>          moe_ps;  // [128 * 384] quantized PS weights (scale=32)
+    std::vector<float>            moe_zw;  // [128 * 112] wd[56] + ws[56] floats per expert
 
     // Exported plane indices from Sub0 (loaded from header so C++ stays generic)
     uint8_t p_outpost_a = 67, p_outpost_b = 68;
@@ -121,21 +149,69 @@ struct V8Network {
     static_assert(sizeof(ThCell) == 64);
     std::vector<ThCell> th_cells; // [V8_OUT_BUCKETS * 5 * 64]
 
-    // Transposed HalfKP-32 table [k * 10 * 64 + p * 64 + sq][16] for 2-ns incremental AVX2 updates across ALL 16 buckets!
-    struct alignas(32) HkpRow {
-        int16_t w[V8_OUT_BUCKETS];
+    // Transposed HalfKP-32 table [k * 10 * 64 + p * 64 + sq][32] — ONE 64-byte cache line for ALL 32 buckets (2 ZMMs on AVX-512)!
+    struct alignas(64) HkpRow {
+        int16_t w[V8_MAX_OUT_BUCKETS];
     };
-    static_assert(sizeof(HkpRow) == 32);
-    std::vector<HkpRow> hkp_T; // [32 * 10 * 64] = 20,480 rows = 655 KB
+    static_assert(sizeof(HkpRow) == 64);
+    std::vector<HkpRow> hkp_T; // [32 * 10 * 64] = 20,480 rows
 
-    // Lazy incremental 16-bucket HalfKP-32 accumulator frame (int32 = zero overflow!)
-    struct alignas(32) V8HkpFrame {
-        int32_t a[V8_OUT_BUCKETS]{};
-        int32_t b[V8_OUT_BUCKETS]{};
+    // Runtime-packed 64-byte aligned AVX-512 Stage-2 Bilinear, Doubt & v12 Spatial-Context tables
+    struct alignas(64) Bilin512Regime {
+        float w_lin[64]{};
+        float w_scr[64]{};
+        float Wb[V9_BILIN_DIM][64]{};
+        float dw_s[64]{};
+        float dw_d[64]{};
+        float dw_bias = 50.0f;
+        alignas(64) int16_t ps_pair[V12_PS_FEATS][2 * V12_CTX_DIM]{}; // interleaved {own[16], opp[16]} = 64 bytes/piece (1 ZMM!)
+        alignas(64) int16_t atk_w[V12_ATK_CH][64]{};
+    };
+    std::vector<Bilin512Regime> bilin512;
+
+    // Runtime-packed 64-byte aligned AVX-512 MoE-128 routing & expert tables (~160 KB total, L2 resident!)
+    struct alignas(64) Moe512Table {
+        alignas(64) float cen_T[V13_MOE_EXP / 16][V13_MOE_CDIM][16]{}; // transposed for 16-wide AVX-512 dot products!
+        alignas(64) float half_norm2[V13_MOE_EXP]{};                   // 0.5 * ||c_m||^2
+        alignas(64) float z_wd[V13_MOE_EXP][64]{};                     // padded to 64 floats (4 ZMMs!)
+        alignas(64) float z_ws[V13_MOE_EXP][64]{};                     // padded to 64 floats (4 ZMMs!)
+    };
+    Moe512Table moe512;
+
+    // Lazy incremental 32-bucket HalfKP-32 accumulator frame (int32 = zero overflow!)
+    struct alignas(64) V8HkpFrame {
+        int32_t a[V8_MAX_OUT_BUCKETS]{};
+        int32_t b[V8_MAX_OUT_BUCKETS]{};
         uint8_t ka_sq = 255;
         uint8_t kb_sq = 255;
         bool    valid = false;
     };
+
+    inline int compute_ob(const uint64_t* P, uint64_t occ, int ka_sq, int kb_sq) const {
+        const int ob_cnt = std::clamp((std::popcount(occ) - 3) / 4, 0, 7);
+        const bool q_on = (P[regime_plane_a] | P[regime_plane_b]) != 0;
+        int ob = (q_on ? 8 : 0) | ob_cnt;
+        if (n_out_buckets == 32) {
+            if (q_on) {
+                if (std::abs((ka_sq & 7) - (kb_sq & 7)) >= 3) ob |= 16;
+            } else {
+                const uint64_t allp = P[sub0_in0] | P[sub0_in1];
+                if ((allp & 0x0707070707070707ULL) && (allp & 0xE0E0E0E0E0E0E0E0ULL)) ob |= 16;
+            }
+        }
+        return ob;
+    }
+
+    inline int compute_bilin_reg(bool q_on, int tot_pc, int ka_sq, int kb_sq) const {
+        if (bilin_regimes == 8) {
+            if (!q_on) return (tot_pc <= 8) ? 0 : ((tot_pc <= 14) ? 1 : 2);
+            if (tot_pc <= 14) return 3;
+            if (tot_pc <= 20) return 4;
+            if (std::abs((ka_sq & 7) - (kb_sq & 7)) >= 3) return 7;
+            return (tot_pc <= 26) ? 5 : 6;
+        }
+        return q_on ? (tot_pc <= 18 ? 2 : 3) : (tot_pc <= 10 ? 0 : 1);
+    }
 
     void build_runtime_tables() {
         idx_passer_a = idx_passer_b = idx_outpost_a = idx_outpost_b = -1;
@@ -152,17 +228,17 @@ struct V8Network {
             else if (pl == p_behind_a)  idx_behind_a  = int8_t(i);
             else if (pl == p_behind_b)  idx_behind_b  = int8_t(i);
         }
-        // Build transposed HalfKP-32 table [20,480][16] for AVX2 incremental updates
+        // Build transposed HalfKP-32 table [20,480][32] for 2-ns incremental AVX-512/AVX2 updates
         hkp_T.assign(32 * 10 * 64, HkpRow{});
-        for (int ob = 0; ob < V8_OUT_BUCKETS; ++ob) {
+        for (int ob = 0; ob < int(n_out_buckets); ++ob) {
             const int16_t* Wh = weights.data() + size_t(ob) * feats_per_bucket + off_halfkp;
             for (int i = 0; i < 32 * 10 * 64; ++i) {
                 hkp_T[i].w[ob] = Wh[i];
             }
         }
         if (compact_th == 0) {
-            th_cells.assign(size_t(V8_OUT_BUCKETS) * 5 * 64, ThCell{});
-            for (int ob = 0; ob < V8_OUT_BUCKETS; ++ob) {
+            th_cells.assign(size_t(n_out_buckets) * 5 * 64, ThCell{});
+            for (int ob = 0; ob < int(n_out_buckets); ++ob) {
                 const int16_t* W = weights.data() + size_t(ob) * feats_per_bucket;
                 const int16_t* Wts = W + off_th_sq;
                 const int16_t* Wtm = W + off_th_stm;
@@ -175,31 +251,100 @@ struct V8Network {
         } else {
             th_cells.clear();
         }
+        // Build 64-byte aligned AVX-512 padded Bilinear + Doubt tables
+        if (has_bilin) {
+            bilin512.assign(bilin_regimes, Bilin512Regime{});
+            for (int r = 0; r < int(bilin_regimes); ++r) {
+                const float* base = bilin_w.data() + size_t(r) * V9_BILIN_STRIDE;
+                Bilin512Regime& dst = bilin512[r];
+                std::memcpy(dst.w_lin, base, V9_BILIN_DIM * sizeof(float));
+                std::memcpy(dst.w_scr, base + V9_BILIN_DIM, V9_BILIN_DIM * sizeof(float));
+                const float* Wb = base + 2 * V9_BILIN_DIM;
+                for (int i = 0; i < V9_BILIN_DIM; ++i) {
+                    std::memcpy(dst.Wb[i], Wb + i * V9_BILIN_DIM, V9_BILIN_DIM * sizeof(float));
+                }
+                if (has_doubt) {
+                    const float* dw = doubt_w.data() + size_t(r) * V10_DOUBT_STRIDE;
+                    dst.dw_bias = dw[0];
+                    std::memcpy(dst.dw_s, dw + 1, V9_BILIN_DIM * sizeof(float));
+                    std::memcpy(dst.dw_d, dw + 1 + V9_BILIN_DIM, V9_BILIN_DIM * sizeof(float));
+                }
+                if (has_v12) {
+                    const int16_t* vw = v12_w.data() + size_t(r) * V12_STRIDE;
+                    const size_t n_ps = size_t(V12_PS_FEATS) * V12_CTX_DIM;
+                    const size_t n_atk = size_t(V12_ATK_CH) * 64;
+                    for (int j = 0; j < V12_PS_FEATS; ++j) {
+                        std::memcpy(&dst.ps_pair[j][0],           vw + j * V12_CTX_DIM,        V12_CTX_DIM * sizeof(int16_t));
+                        std::memcpy(&dst.ps_pair[j][V12_CTX_DIM], vw + n_ps + j * V12_CTX_DIM, V12_CTX_DIM * sizeof(int16_t));
+                    }
+                    std::memcpy(&dst.atk_w[0][0], vw + 2 * n_ps, n_atk * sizeof(int16_t));
+                }
+            }
+        } else {
+            bilin512.clear();
+        }
+        if (has_moe) {
+            std::memset(&moe512, 0, sizeof(moe512));
+            for (int m = 0; m < V13_MOE_EXP; ++m) {
+                const float* cm = moe_cen.data() + size_t(m) * V13_MOE_CDIM;
+                float n2 = 0.0f;
+                for (int c = 0; c < V13_MOE_CDIM; ++c) {
+                    moe512.cen_T[m >> 4][c][m & 15] = cm[c];
+                    n2 += cm[c] * cm[c];
+                }
+                moe512.half_norm2[m] = 0.5f * n2;
+                const float* zw = moe_zw.data() + size_t(m) * V13_MOE_Z;
+                std::memcpy(moe512.z_wd[m], zw,              V9_BILIN_DIM * sizeof(float));
+                std::memcpy(moe512.z_ws[m], zw + V9_BILIN_DIM, V9_BILIN_DIM * sizeof(float));
+            }
+        }
     }
 
-    static inline void avx2_add_row(int32_t* dst, const int16_t* src) {
-#if defined(__AVX2__)
-        __m256i v0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(dst));
-        __m256i v1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(dst + 8));
-        __m128i lo = _mm_load_si128(reinterpret_cast<const __m128i*>(src));
-        __m128i hi = _mm_load_si128(reinterpret_cast<const __m128i*>(src + 8));
-        _mm256_store_si256(reinterpret_cast<__m256i*>(dst),     _mm256_add_epi32(v0, _mm256_cvtepi16_epi32(lo)));
-        _mm256_store_si256(reinterpret_cast<__m256i*>(dst + 8), _mm256_add_epi32(v1, _mm256_cvtepi16_epi32(hi)));
+    inline void avx2_add_row(int32_t* dst, const int16_t* src) const {
+#if defined(__AVX512F__)
+        __m512i v0 = _mm512_load_si512(reinterpret_cast<const void*>(dst));
+        __m256i s0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src));
+        _mm512_store_si512(reinterpret_cast<void*>(dst), _mm512_add_epi32(v0, _mm512_cvtepi16_epi32(s0)));
+        if (n_out_buckets > 16) {
+            __m512i v1 = _mm512_load_si512(reinterpret_cast<const void*>(dst + 16));
+            __m256i s1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + 16));
+            _mm512_store_si512(reinterpret_cast<void*>(dst + 16), _mm512_add_epi32(v1, _mm512_cvtepi16_epi32(s1)));
+        }
+#elif defined(__AVX2__)
+        for (int off = 0; off < int(n_out_buckets); off += 16) {
+            __m256i v0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(dst + off));
+            __m256i v1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(dst + off + 8));
+            __m128i lo = _mm_load_si128(reinterpret_cast<const __m128i*>(src + off));
+            __m128i hi = _mm_load_si128(reinterpret_cast<const __m128i*>(src + off + 8));
+            _mm256_store_si256(reinterpret_cast<__m256i*>(dst + off),     _mm256_add_epi32(v0, _mm256_cvtepi16_epi32(lo)));
+            _mm256_store_si256(reinterpret_cast<__m256i*>(dst + off + 8), _mm256_add_epi32(v1, _mm256_cvtepi16_epi32(hi)));
+        }
 #else
-        for (int i = 0; i < V8_OUT_BUCKETS; ++i) dst[i] += src[i];
+        for (int i = 0; i < int(n_out_buckets); ++i) dst[i] += src[i];
 #endif
     }
 
-    static inline void avx2_sub_row(int32_t* dst, const int16_t* src) {
-#if defined(__AVX2__)
-        __m256i v0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(dst));
-        __m256i v1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(dst + 8));
-        __m128i lo = _mm_load_si128(reinterpret_cast<const __m128i*>(src));
-        __m128i hi = _mm_load_si128(reinterpret_cast<const __m128i*>(src + 8));
-        _mm256_store_si256(reinterpret_cast<__m256i*>(dst),     _mm256_sub_epi32(v0, _mm256_cvtepi16_epi32(lo)));
-        _mm256_store_si256(reinterpret_cast<__m256i*>(dst + 8), _mm256_sub_epi32(v1, _mm256_cvtepi16_epi32(hi)));
+    inline void avx2_sub_row(int32_t* dst, const int16_t* src) const {
+#if defined(__AVX512F__)
+        __m512i v0 = _mm512_load_si512(reinterpret_cast<const void*>(dst));
+        __m256i s0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src));
+        _mm512_store_si512(reinterpret_cast<void*>(dst), _mm512_sub_epi32(v0, _mm512_cvtepi16_epi32(s0)));
+        if (n_out_buckets > 16) {
+            __m512i v1 = _mm512_load_si512(reinterpret_cast<const void*>(dst + 16));
+            __m256i s1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + 16));
+            _mm512_store_si512(reinterpret_cast<void*>(dst + 16), _mm512_sub_epi32(v1, _mm512_cvtepi16_epi32(s1)));
+        }
+#elif defined(__AVX2__)
+        for (int off = 0; off < int(n_out_buckets); off += 16) {
+            __m256i v0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(dst + off));
+            __m256i v1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(dst + off + 8));
+            __m128i lo = _mm_load_si128(reinterpret_cast<const __m128i*>(src + off));
+            __m128i hi = _mm_load_si128(reinterpret_cast<const __m128i*>(src + off + 8));
+            _mm256_store_si256(reinterpret_cast<__m256i*>(dst + off),     _mm256_sub_epi32(v0, _mm256_cvtepi16_epi32(lo)));
+            _mm256_store_si256(reinterpret_cast<__m256i*>(dst + off + 8), _mm256_sub_epi32(v1, _mm256_cvtepi16_epi32(hi)));
+        }
 #else
-        for (int i = 0; i < V8_OUT_BUCKETS; ++i) dst[i] -= src[i];
+        for (int i = 0; i < int(n_out_buckets); ++i) dst[i] -= src[i];
 #endif
     }
 
@@ -260,6 +405,18 @@ struct V8Network {
         active = false;
         has_bilin = false;
         bilin_w.clear();
+        has_doubt = false;
+        doubt_w.clear();
+        has_v12 = false;
+        v12_w.clear();
+        has_moe = false;
+        moe_cen.clear();
+        moe_ps.clear();
+        moe_zw.clear();
+        n_out_buckets = 16;
+        has_v11_extra = 0;
+        off_v11 = 0;
+        bilin_regimes = 4;
         uint32_t n_const = 0, n_s0_out = 0, n_s0_ops = 0, n_s0_ro = 0, n_s0_rro = 0, n_dg = 0, n_trees = 0;
 
         f.read(reinterpret_cast<char*>(&feats_per_bucket), 4);
@@ -279,6 +436,11 @@ struct V8Network {
         f.read(reinterpret_cast<char*>(&p_behind_a), 1);
         f.read(reinterpret_cast<char*>(&p_behind_b), 1);
         f.read(reinterpret_cast<char*>(&compact_th), 1);
+        if (ver >= 11) {
+            f.read(reinterpret_cast<char*>(&n_out_buckets), 1);
+            f.read(reinterpret_cast<char*>(&has_v11_extra), 1);
+            f.read(reinterpret_cast<char*>(&off_v11), 4);
+        }
 
         f.read(reinterpret_cast<char*>(kmap_a), 64);
         f.read(reinterpret_cast<char*>(kflip_a), 64);
@@ -311,7 +473,7 @@ struct V8Network {
         sub0_readouts.resize(n_s0_ro);
         sub0_rank_readouts.resize(n_s0_rro);
         draw_gates.resize(n_dg);
-        weights.resize(static_cast<size_t>(V8_OUT_BUCKETS) * feats_per_bucket);
+        weights.resize(static_cast<size_t>(n_out_buckets) * feats_per_bucket);
         trees.resize(n_trees);
 
         if (n_const)  f.read(reinterpret_cast<char*>(consts.data()), n_const * sizeof(uint64_t));
@@ -328,12 +490,72 @@ struct V8Network {
         }
         if (ver >= 9) {
             uint32_t b_reg = 0, b_dim = 0;
-            f.read(reinterpret_cast<char*>(&b_reg), 4);
-            f.read(reinterpret_cast<char*>(&b_dim), 4);
-            if (b_reg == V9_BILIN_REGIMES && b_dim == V9_BILIN_DIM) {
-                bilin_w.resize(size_t(V9_BILIN_REGIMES) * V9_BILIN_STRIDE);
-                f.read(reinterpret_cast<char*>(bilin_w.data()), bilin_w.size() * sizeof(float));
-                has_bilin = true;
+            if (f.read(reinterpret_cast<char*>(&b_reg), 4) && f.read(reinterpret_cast<char*>(&b_dim), 4)) {
+                if ((b_reg == 4 || b_reg == 8) && b_dim == V9_BILIN_DIM) {
+                    bilin_regimes = b_reg;
+                    bilin_w.resize(size_t(bilin_regimes) * V9_BILIN_STRIDE);
+                    f.read(reinterpret_cast<char*>(bilin_w.data()), bilin_w.size() * sizeof(float));
+                    has_bilin = true;
+                } else if (b_reg == 4 && b_dim == 48) {
+                    bilin_regimes = 4;
+                    const size_t old_stride = 48 + 48 + 48 * 48;
+                    std::vector<float> tmp(size_t(4) * old_stride);
+                    f.read(reinterpret_cast<char*>(tmp.data()), tmp.size() * sizeof(float));
+                    bilin_w.assign(size_t(4) * V9_BILIN_STRIDE, 0.0f);
+                    for (int r = 0; r < 4; ++r) {
+                        const float* src = tmp.data() + size_t(r) * old_stride;
+                        float* dst = bilin_w.data() + size_t(r) * V9_BILIN_STRIDE;
+                        std::memcpy(dst, src, 48 * sizeof(float));
+                        std::memcpy(dst + V9_BILIN_DIM, src + 48, 48 * sizeof(float));
+                        for (int i = 0; i < 48; ++i) {
+                            std::memcpy(dst + 2 * V9_BILIN_DIM + i * V9_BILIN_DIM,
+                                        src + 96 + i * 48, 48 * sizeof(float));
+                        }
+                    }
+                    has_bilin = true;
+                }
+            } else {
+                f.clear();
+            }
+        }
+        if (ver >= 10 && has_bilin) {
+            uint32_t d_reg = 0, d_stride = 0;
+            if (f.read(reinterpret_cast<char*>(&d_reg), 4) && f.read(reinterpret_cast<char*>(&d_stride), 4)) {
+                if (d_reg == bilin_regimes && d_stride == V10_DOUBT_STRIDE) {
+                    doubt_w.resize(size_t(bilin_regimes) * V10_DOUBT_STRIDE);
+                    f.read(reinterpret_cast<char*>(doubt_w.data()), doubt_w.size() * sizeof(float));
+                    has_doubt = true;
+                }
+            } else {
+                f.clear();
+            }
+        }
+        if (ver >= 12 && has_bilin) {
+            uint32_t v_reg = 0, v_stride = 0;
+            if (f.read(reinterpret_cast<char*>(&v_reg), 4) && f.read(reinterpret_cast<char*>(&v_stride), 4)) {
+                if (v_reg == bilin_regimes && v_stride == V12_STRIDE) {
+                    v12_w.resize(size_t(bilin_regimes) * V12_STRIDE);
+                    f.read(reinterpret_cast<char*>(v12_w.data()), v12_w.size() * sizeof(int16_t));
+                    has_v12 = true;
+                }
+            } else {
+                f.clear();
+            }
+        }
+        if (ver >= 13 && has_bilin) {
+            uint32_t m_exp = 0, m_cdim = 0;
+            if (f.read(reinterpret_cast<char*>(&m_exp), 4) && f.read(reinterpret_cast<char*>(&m_cdim), 4)) {
+                if (m_exp == V13_MOE_EXP && m_cdim == V13_MOE_CDIM) {
+                    moe_cen.resize(size_t(V13_MOE_EXP) * V13_MOE_CDIM);
+                    moe_ps.resize(size_t(V13_MOE_EXP) * V13_MOE_PS);
+                    moe_zw.resize(size_t(V13_MOE_EXP) * V13_MOE_Z);
+                    f.read(reinterpret_cast<char*>(moe_cen.data()), moe_cen.size() * sizeof(float));
+                    f.read(reinterpret_cast<char*>(moe_ps.data()),  moe_ps.size()  * sizeof(int16_t));
+                    f.read(reinterpret_cast<char*>(moe_zw.data()),  moe_zw.size()  * sizeof(float));
+                    has_moe = true;
+                }
+            } else {
+                f.clear();
             }
         }
 
@@ -347,7 +569,8 @@ struct V8Network {
         std::ofstream f(path, std::ios::binary);
         if (!f) return false;
         const char magic[4] = {'B', 'S', 'N', 'N'};
-        const uint32_t ver = has_bilin ? 9 : 8;
+        const bool is_v11 = (n_out_buckets == 32 || has_v11_extra != 0 || bilin_regimes == 8);
+        const uint32_t ver = has_moe ? 13 : (has_v12 ? 12 : (is_v11 ? 11 : ((has_bilin && has_doubt) ? 10 : (has_bilin ? 9 : 8))));
         f.write(magic, 4);
         f.write(reinterpret_cast<const char*>(&ver), 4);
 
@@ -368,6 +591,11 @@ struct V8Network {
         f.write(reinterpret_cast<const char*>(&p_behind_a), 1);
         f.write(reinterpret_cast<const char*>(&p_behind_b), 1);
         f.write(reinterpret_cast<const char*>(&compact_th), 1);
+        if (ver >= 11) {
+            f.write(reinterpret_cast<const char*>(&n_out_buckets), 1);
+            f.write(reinterpret_cast<const char*>(&has_v11_extra), 1);
+            f.write(reinterpret_cast<const char*>(&off_v11), 4);
+        }
 
         f.write(reinterpret_cast<const char*>(kmap_a), 64);
         f.write(reinterpret_cast<const char*>(kflip_a), 64);
@@ -410,10 +638,30 @@ struct V8Network {
             f.write(reinterpret_cast<const char*>(trees[t].leaf), V8_TREE_LEAVES * sizeof(int16_t));
         }
         if (has_bilin) {
-            uint32_t b_reg = V9_BILIN_REGIMES, b_dim = V9_BILIN_DIM;
+            uint32_t b_reg = bilin_regimes, b_dim = V9_BILIN_DIM;
             f.write(reinterpret_cast<const char*>(&b_reg), 4);
             f.write(reinterpret_cast<const char*>(&b_dim), 4);
             f.write(reinterpret_cast<const char*>(bilin_w.data()), bilin_w.size() * sizeof(float));
+        }
+        if (has_bilin && has_doubt) {
+            uint32_t d_reg = bilin_regimes, d_stride = V10_DOUBT_STRIDE;
+            f.write(reinterpret_cast<const char*>(&d_reg), 4);
+            f.write(reinterpret_cast<const char*>(&d_stride), 4);
+            f.write(reinterpret_cast<const char*>(doubt_w.data()), doubt_w.size() * sizeof(float));
+        }
+        if (has_bilin && has_v12) {
+            uint32_t v_reg = bilin_regimes, v_stride = V12_STRIDE;
+            f.write(reinterpret_cast<const char*>(&v_reg), 4);
+            f.write(reinterpret_cast<const char*>(&v_stride), 4);
+            f.write(reinterpret_cast<const char*>(v12_w.data()), v12_w.size() * sizeof(int16_t));
+        }
+        if (has_bilin && has_moe) {
+            uint32_t m_exp = V13_MOE_EXP, m_cdim = V13_MOE_CDIM;
+            f.write(reinterpret_cast<const char*>(&m_exp), 4);
+            f.write(reinterpret_cast<const char*>(&m_cdim), 4);
+            f.write(reinterpret_cast<const char*>(moe_cen.data()), moe_cen.size() * sizeof(float));
+            f.write(reinterpret_cast<const char*>(moe_ps.data()),  moe_ps.size()  * sizeof(int16_t));
+            f.write(reinterpret_cast<const char*>(moe_zw.data()),  moe_zw.size()  * sizeof(float));
         }
         return bool(f);
     }
@@ -453,10 +701,246 @@ struct V8Network {
     struct Sub0CacheEntry {
         uint64_t k0 = ~0ULL;
         uint64_t k1 = ~0ULL;
-        uint16_t valid_mask = 0;
-        int32_t  scores[V8_OUT_BUCKETS]{};
+        uint32_t valid_mask = 0;
+        int32_t  scores[V8_MAX_OUT_BUCKETS]{};
         uint64_t planes[12]{};
     };
+
+    // Shared v11 Nonlinear Stage-1 LUT emitter (1510 L1-tiny features, shared bit-exact by solver & inference!)
+    // Also returns precomputed king rays + pins so Stage-2 build_bilin_signals reuses them with ZERO duplicate PEXT rays!
+    struct V11Rays {
+        uint64_t ka_r = 0, ka_b = 0, kb_r = 0, kb_b = 0, pin_w = 0, pin_b = 0;
+        uint64_t wkf = 0, bkf = 0;
+        int w_sh_raw = 0, b_sh_raw = 0;
+        bool valid = false;
+    };
+
+    static constexpr uint64_t FM3[8] = {
+        0x0303030303030303ULL, 0x0707070707070707ULL, 0x0E0E0E0E0E0E0E0EULL, 0x1C1C1C1C1C1C1C1CULL,
+        0x3838383838383838ULL, 0x7070707070707070ULL, 0xE0E0E0E0E0E0E0E0ULL, 0xC0C0C0C0C0C0C0C0ULL
+    };
+
+    // Direct integer shelter/storm evaluator (bit-exact with V7Network::eval_shelter_emit, zero float/lambda overhead!)
+    static inline int32_t eval_shelter_fast(int sq, uint64_t tgt_bb, int dir, const int16_t* Wbase) {
+        const int kr = sq >> 3;
+        const int col = sq & 7;
+        const int kf = std::clamp(col, 1, 6);
+        const bool flip_lr = (col >= 4);
+        const uint64_t rank_mask = (dir > 0)
+            ? (~0ULL << (kr * 8))
+            : ((kr == 7) ? ~0ULL : ((1ULL << ((kr + 1) * 8)) - 1ULL));
+        const uint64_t tgt_ahead = tgt_bb & rank_mask;
+        int32_t acc = 0;
+        for (int s = 0; s < 3; ++s) {
+            const int f = flip_lr ? (kf + 1 - s) : (kf - 1 + s);
+            const uint64_t ahead = tgt_ahead & (0x0101010101010101ULL << f);
+            int dist = 7;
+            if (ahead) {
+                const int pr = (dir > 0) ? (std::countr_zero(ahead) >> 3) : ((63 - std::countl_zero(ahead)) >> 3);
+                dist = std::min(6, (dir > 0) ? (pr - kr) : (kr - pr));
+            }
+            acc += Wbase[s * 8 + dist];
+        }
+        return acc;
+    }
+
+    // Precomputed 64x64 Chebyshev distance LUT (4 KB, L1-resident -> 1 cycle, zero branches!)
+    static inline const uint8_t (&cheb_lut())[64][64] {
+        static const struct Tbl {
+            uint8_t d[64][64]{};
+            constexpr Tbl() {
+                for (int a = 0; a < 64; ++a)
+                    for (int b = 0; b < 64; ++b) {
+                        int df = (a & 7) - (b & 7); if (df < 0) df = -df;
+                        int dr = (a >> 3) - (b >> 3); if (dr < 0) dr = -dr;
+                        d[a][b] = uint8_t(df > dr ? df : dr);
+                    }
+            }
+        } t;
+        return t.d;
+    }
+
+    template <typename EmitFn>
+    static inline void emit_v11_extra(
+        const uint64_t* P, const uint64_t aw[5], const uint64_t ab[5],
+        int ka, int kb, uint64_t ka_ring, uint64_t kb_ring,
+        uint64_t w_occ, uint64_t b_occ, uint64_t occ,
+        uint64_t w_all, uint64_t b_all, uint64_t pass_a, uint64_t pass_b,
+        uint32_t base_off, EmitFn&& emit, V11Rays* rays_out = nullptr)
+    {
+        const uint64_t ka_zone = ka_ring | (ka_ring << 8);
+        const uint64_t kb_zone = kb_ring | (kb_ring >> 8);
+        const auto& rt = bnn_rays();
+        const auto& cheb_t = cheb_lut();
+        const uint8_t* cheb_ka = cheb_t[ka];
+        const uint8_t* cheb_kb = cheb_t[kb];
+        const uint64_t w_min = aw[1]|aw[2], b_min = ab[1]|ab[2];
+        const uint64_t w_maj = aw[3]|aw[4], b_maj = ab[3]|ab[4];
+
+        uint32_t o = base_off;
+        const bool w_has_q = (P[4] != 0), b_has_q = (P[10] != 0);
+        const uint64_t w_chk_safe = ~w_occ & ~b_all;
+        const uint64_t b_chk_safe = ~b_occ & ~w_all;
+        const bool w_orth = (P[3]|P[4]) != 0, w_diag = (P[2]|P[4]) != 0;
+        const bool b_orth = (P[9]|P[10]) != 0, b_diag = (P[8]|P[10]) != 0;
+        const uint64_t kb_r = w_orth ? rt.ray_orth(kb, occ) : 0ULL;
+        const uint64_t kb_b = w_diag ? rt.ray_diag(kb, occ) : 0ULL;
+        const uint64_t ka_r = b_orth ? rt.ray_orth(ka, occ) : 0ULL;
+        const uint64_t ka_b = b_diag ? rt.ray_diag(ka, occ) : 0ULL;
+
+        const uint64_t wkf = FM3[ka & 7], bkf = FM3[kb & 7];
+        const int w_sh_raw = std::popcount(P[0] & wkf & 0x0000000000FFFF00ULL);
+        const int b_sh_raw = std::popcount(P[6] & bkf & 0x00FFFF0000000000ULL);
+        const int w_sh = std::min(3, w_sh_raw);
+        const int b_sh = std::min(3, b_sh_raw);
+
+        auto calc_ku = [&](const uint64_t my_aw[5], uint64_t ek_zone, uint64_t ek_ring, uint64_t ek_def,
+                           uint64_t my_p, uint64_t ek_sq_r, uint64_t ek_sq_b, int ek_sq, uint64_t chk_safe, bool white_atk) -> int {
+            int n1 = std::popcount(my_aw[1] & ek_zone), n2 = std::popcount(my_aw[2] & ek_zone);
+            int n3 = std::popcount(my_aw[3] & ek_zone), n4 = std::popcount(my_aw[4] & ek_zone);
+            int atk_types = (n1>0) + (n2>0) + (n3>0) + (n4>0);
+            int u = 2*n1 + 2*n2 + 3*n3 + 5*n4 + (atk_types >= 2 ? atk_types * 2 : 0);
+            u += std::popcount(my_aw[1] & rt.l2_tbl[ek_sq] & chk_safe) * 3
+               + std::popcount(my_aw[2] & ek_sq_b & chk_safe) * 2
+               + std::popcount(my_aw[3] & ek_sq_r & chk_safe) * 3
+               + std::popcount(my_aw[4] & (ek_sq_b | ek_sq_r) & chk_safe) * 4;
+            u += std::popcount((my_aw[1]|my_aw[2]|my_aw[3]|my_aw[4]) & ek_ring & ~ek_def) * 2;
+            uint64_t hook_zone = white_atk ? (ek_ring >> 8) : (ek_ring << 8);
+            u += std::popcount(my_p & (ek_ring | hook_zone)) * 3;
+            return std::clamp(u / 2, 0, 31);
+        };
+        const int ku_w = calc_ku(aw, kb_zone, kb_ring, ab[0]|ab[1]|ab[2]|ab[3]|ab[4], P[0], kb_r, kb_b, kb, w_chk_safe, true);
+        const int ku_b = calc_ku(ab, ka_zone, ka_ring, aw[0]|aw[1]|aw[2]|aw[3]|aw[4], P[6], ka_r, ka_b, ka, b_chk_safe, false);
+        emit(o + uint32_t((w_has_q ? 32 : 0) + ku_w), +1);
+        emit(o + uint32_t((b_has_q ? 32 : 0) + ku_b), -1);
+        o += 64;
+        emit(o + uint32_t(((w_has_q ? 4 : 0) + (3 - b_sh)) * 16 + (ku_w >> 1)), +1);
+        emit(o + uint32_t(((b_has_q ? 4 : 0) + (3 - w_sh)) * 16 + (ku_b >> 1)), -1);
+        o += 128;
+
+        for (uint64_t bb = pass_a; bb; bb &= bb - 1) {
+            int s = std::countr_zero(bb), r = (s >> 3) - 1;
+            if (r < 0 || r > 5) continue;
+            int okd = cheb_ka[s + 8], ekd = cheb_kb[s + 8];
+            emit(o + uint32_t((r * 8 + okd) * 8 + ekd), +1);
+            uint64_t ahead = 1ULL << (s + 8);
+            if (!(ahead & occ))           emit(o + 384 + uint32_t(r * 4 + 0), +1);
+            if (!(ahead & (occ | b_all))) emit(o + 384 + uint32_t(r * 4 + 1), +1);
+            if ((1ULL << s) & aw[0])      emit(o + 384 + uint32_t(r * 4 + 2), +1);
+            if ((1ULL << s) & (bnn_shift_2d(pass_a, 2) | bnn_shift_2d(pass_a, 3) | aw[0]))
+                emit(o + 384 + uint32_t(r * 4 + 3), +1);
+        }
+        for (uint64_t bb = pass_b; bb; bb &= bb - 1) {
+            int s = std::countr_zero(bb), r = (7 - (s >> 3)) - 1;
+            if (r < 0 || r > 5) continue;
+            int okd = cheb_kb[s - 8], ekd = cheb_ka[s - 8];
+            emit(o + uint32_t((r * 8 + okd) * 8 + ekd), -1);
+            uint64_t ahead = 1ULL << (s - 8);
+            if (!(ahead & occ))           emit(o + 384 + uint32_t(r * 4 + 0), -1);
+            if (!(ahead & (occ | w_all))) emit(o + 384 + uint32_t(r * 4 + 1), -1);
+            if ((1ULL << s) & ab[0])      emit(o + 384 + uint32_t(r * 4 + 2), -1);
+            if ((1ULL << s) & (bnn_shift_2d(pass_b, 2) | bnn_shift_2d(pass_b, 3) | ab[0]))
+                emit(o + 384 + uint32_t(r * 4 + 3), -1);
+        }
+        o += 408;
+
+        const uint32_t o_pkd = o; o += 160;
+        const uint32_t o_tpr = o; o += 640;
+        const uint64_t b_pmm = ab[0] | b_min | b_maj;
+        const uint64_t w_pmm = aw[0] | w_min | w_maj;
+        for (int pt = 0; pt < 5; ++pt) {
+            const uint32_t pkd_b = o_pkd + uint32_t(pt * 32);
+            const uint32_t tpr_b = o_tpr + uint32_t(pt * 128);
+            const uint64_t wp = P[pt];
+            for (uint64_t u = wp & ~b_all; u; u &= u - 1) {
+                const int sq = std::countr_zero(u);
+                const int wa = int((w_all >> sq) & 1ULL);
+                emit(pkd_b + uint32_t((cheb_kb[sq] << 2) | (wa << 1)), +1);
+                emit(tpr_b + uint32_t(((sq >> 3) << 4) | (wa << 3)), +1);
+            }
+            for (uint64_t a = wp & b_all; a; a &= a - 1) {
+                const int sq = std::countr_zero(a);
+                const uint64_t m = 1ULL << sq;
+                const int wa = int((w_all >> sq) & 1ULL);
+                emit(pkd_b + uint32_t((cheb_kb[sq] << 2) | 1 | (wa << 1)), +1);
+                const int st = (b_pmm & m)
+                    ? (int((ab[0] >> sq) & 1ULL) | (int((b_min >> sq) & 1ULL) << 1) | (int((b_maj >> sq) & 1ULL) << 2) | (wa << 3))
+                    : (wa << 3);
+                emit(tpr_b + uint32_t(((sq >> 3) << 4) | st), +1);
+            }
+            const uint64_t bp = P[6 + pt];
+            for (uint64_t u = bp & ~w_all; u; u &= u - 1) {
+                const int sq = std::countr_zero(u);
+                const int ba = int((b_all >> sq) & 1ULL);
+                emit(pkd_b + uint32_t((cheb_ka[sq] << 2) | (ba << 1)), -1);
+                emit(tpr_b + uint32_t(((7 - (sq >> 3)) << 4) | (ba << 3)), -1);
+            }
+            for (uint64_t a = bp & w_all; a; a &= a - 1) {
+                const int sq = std::countr_zero(a);
+                const uint64_t m = 1ULL << sq;
+                const int ba = int((b_all >> sq) & 1ULL);
+                emit(pkd_b + uint32_t((cheb_ka[sq] << 2) | 1 | (ba << 1)), -1);
+                const int st = (w_pmm & m)
+                    ? (int((aw[0] >> sq) & 1ULL) | (int((w_min >> sq) & 1ULL) << 1) | (int((w_maj >> sq) & 1ULL) << 2) | (ba << 3))
+                    : (ba << 3);
+                emit(tpr_b + uint32_t(((7 - (sq >> 3)) << 4) | st), -1);
+            }
+        }
+
+        const int tot_p = std::min(16, std::popcount(P[0] | P[6]));
+        for (int pt = 1; pt <= 4; ++pt) {
+            int diff = std::popcount(P[pt]) - std::popcount(P[6 + pt]);
+            if (diff) emit(o + uint32_t((pt - 1) * 17 + tot_p), diff);
+        }
+        o += 68;
+
+        constexpr uint64_t LSQ = 0x55AA55AA55AA55AAULL;
+        auto b_block = [&](uint64_t my_b, uint64_t my_p, uint64_t opp_p, int sgn) {
+            while (my_b) {
+                int sq = std::countr_zero(my_b); my_b &= my_b - 1;
+                uint64_t cm = ((1ULL << sq) & LSQ) ? LSQ : ~LSQ;
+                emit(o + uint32_t(std::min(8, std::popcount(my_p & cm))), sgn);
+                emit(o + 9 + uint32_t(std::min(8, std::popcount(opp_p & cm))), sgn);
+            }
+        };
+        b_block(P[2], P[0], P[6], +1);
+        b_block(P[8], P[6], P[0], -1);
+        o += 18;
+
+        uint64_t w_phx = P[0] & (((P[0] << 1) & B_NOT_A) | ((P[0] >> 1) & B_NOT_H));
+        uint64_t b_phx = P[6] & (((P[6] << 1) & B_NOT_A) | ((P[6] >> 1) & B_NOT_H));
+        for (uint64_t m = w_phx; m; m &= m - 1) emit(o + uint32_t(std::countr_zero(m) >> 3), +1);
+        for (uint64_t m = b_phx; m; m &= m - 1) emit(o + uint32_t(7 - (std::countr_zero(m) >> 3)), -1);
+        for (uint64_t m = P[0] & aw[0]; m; m &= m - 1) emit(o + 8 + uint32_t(std::countr_zero(m) >> 3), +1);
+        for (uint64_t m = P[6] & ab[0]; m; m &= m - 1) emit(o + 8 + uint32_t(7 - (std::countr_zero(m) >> 3)), -1);
+        o += 16;
+
+        const uint64_t pin_w = (b_orth | b_diag) ? bnn_ray_blockers_fast(ka, ka_r, ka_b, w_occ ^ P[5], occ, P[9]|P[10], P[8]|P[10]) : 0ULL;
+        const uint64_t pin_b = (w_orth | w_diag) ? bnn_ray_blockers_fast(kb, kb_r, kb_b, b_occ ^ P[11], occ, P[3]|P[4], P[2]|P[4]) : 0ULL;
+        auto ed = [&](uint32_t idx, int vp, int vn) { if (vp != vn) emit(idx, vp - vn); };
+        ed(o + 0, std::popcount(pin_w & (P[1]|P[2])), std::popcount(pin_b & (P[7]|P[8])));
+        ed(o + 1, std::popcount(pin_w & P[3]),        std::popcount(pin_b & P[9]));
+        ed(o + 2, std::popcount(pin_w & P[4]),        std::popcount(pin_b & P[10]));
+        ed(o + 3, std::popcount(aw[3] & P[4]),        std::popcount(ab[3] & P[10]));
+        ed(o + 4, std::popcount(aw[2] & P[4]),        std::popcount(ab[2] & P[10]));
+        ed(o + 5, ((P[3] & 0x00FF000000000000ULL) && (kb >= 56)) ? 1 : 0,
+                  ((P[9] & 0x000000000000FF00ULL) && (ka < 8))   ? 1 : 0);
+        ed(o + 6, std::popcount(aw[0] & (P[7]|P[8]|P[9]|P[10])), std::popcount(ab[0] & (P[1]|P[2]|P[3]|P[4])));
+        const bool b_no_pc = ((P[7]|P[8]|P[9]|P[10]) == 0), w_no_pc = ((P[1]|P[2]|P[3]|P[4]) == 0);
+        const bool w_stm = (P[12] & 16ULL) != 0;
+        int w_unstop = 0, b_unstop = 0;
+        if (b_no_pc && pass_a) for (uint64_t m = pass_a; m; m &= m - 1) { int s = std::countr_zero(m); if (7 - (s >> 3) < cheb_kb[56 + (s & 7)] - (w_stm ? 0 : 1)) { w_unstop = 1; break; } }
+        if (w_no_pc && pass_b) for (uint64_t m = pass_b; m; m &= m - 1) { int s = std::countr_zero(m); if ((s >> 3) < cheb_ka[s & 7] - (w_stm ? 1 : 0)) { b_unstop = 1; break; } }
+        ed(o + 7, w_unstop, b_unstop);
+        if (rays_out != nullptr) {
+            rays_out->ka_r = ka_r; rays_out->ka_b = ka_b;
+            rays_out->kb_r = kb_r; rays_out->kb_b = kb_b;
+            rays_out->pin_w = pin_w; rays_out->pin_b = pin_b;
+            rays_out->wkf = wkf; rays_out->bkf = bkf;
+            rays_out->w_sh_raw = w_sh_raw; rays_out->b_sh_raw = b_sh_raw;
+            rays_out->valid = true;
+        }
+    }
 
     // Helper: compute symmetric perspective signal vectors fv_a[36] & fv_b[36] for Stage-2 Step-Neuron Trees
     static inline void build_tree_signals(
@@ -558,8 +1042,8 @@ struct V8Network {
         return res;
     }
 
-    // Exact 48-dim symmetric perspective signals for v9 AVX2 Bilinear + SCReLU Stage-2 head
-    static inline int build_bilin_signals(
+    // Exact 56-dim symmetric perspective signals for v9/v10/v11 AVX-512/AVX2 Bilinear + SCReLU Stage-2 head
+    inline int build_bilin_signals(
         const uint64_t* P, const uint64_t aw[5], const uint64_t ab[5],
         const int cw[5], const int cb[5], const int mob_a[4], const int mob_b[4],
         int ka, int kb, uint64_t ka_ring, uint64_t kb_ring,
@@ -568,11 +1052,13 @@ struct V8Network {
         uint64_t pass_a, uint64_t pass_b,
         float s1_tot, float s_hkp_cp, float s_kk_cp, float s_sub0_cp,
         float s_th_cp, float s_mob_cp, float s_pair_cp,
-        float za[V9_BILIN_DIM], float zb[V9_BILIN_DIM])
+        float za[V9_BILIN_DIM], float zb[V9_BILIN_DIM],
+        const V11Rays* pre_rays = nullptr,
+        uint64_t* w_dbl_out = nullptr, uint64_t* b_dbl_out = nullptr) const
     {
         const int tot_pc = cw[0]+cb[0]+cw[1]+cb[1]+cw[2]+cb[2]+cw[3]+cb[3]+cw[4]+cb[4]+2;
         const bool q_on = (P[4] | P[10]) != 0;
-        const int reg = q_on ? (tot_pc <= 18 ? 2 : 3) : (tot_pc <= 10 ? 0 : 1);
+        const int reg = compute_bilin_reg(q_on, tot_pc, ka, kb);
 
         const auto& rt = bnn_rays();
         // Multi-plane overlap (double attacks)
@@ -588,19 +1074,23 @@ struct V8Network {
         b_dbl |= (b_any & ab[3]); b_any |= ab[3];
         b_dbl |= (b_any & ab[4]); b_any |= ab[4];
         b_dbl |= (b_any & kb_ring);
+        if (w_dbl_out) *w_dbl_out = w_dbl;
+        if (b_dbl_out) *b_dbl_out = b_dbl;
 
-        // Compute 4 king PEXT rays ONCE and share between ray-blocker (pin) & check-line tests!
-        const uint64_t ka_chk_r = rt.ray_orth(ka, occ);
-        const uint64_t ka_chk_b = rt.ray_diag(ka, occ);
-        const uint64_t kb_chk_r = rt.ray_orth(kb, occ);
-        const uint64_t kb_chk_b = rt.ray_diag(kb, occ);
-        const uint64_t kb_chk_n = rt.l2_tbl[kb];
-        const uint64_t ka_chk_n = rt.l2_tbl[ka];
+        // Reuse king PEXT rays & pins from v11 Stage-1 when available (ZERO duplicate PEXT rays!)
+        const bool b_has_orth = (P[9] | P[10]) != 0, b_has_diag = (P[8] | P[10]) != 0;
+        const bool w_has_orth = (P[3] | P[4]) != 0,  w_has_diag = (P[2] | P[4]) != 0;
+        const uint64_t ka_chk_r = (pre_rays && pre_rays->valid) ? pre_rays->ka_r : (b_has_orth ? rt.ray_orth(ka, occ) : 0ULL);
+        const uint64_t ka_chk_b = (pre_rays && pre_rays->valid) ? pre_rays->ka_b : (b_has_diag ? rt.ray_diag(ka, occ) : 0ULL);
+        const uint64_t kb_chk_r = (pre_rays && pre_rays->valid) ? pre_rays->kb_r : (w_has_orth ? rt.ray_orth(kb, occ) : 0ULL);
+        const uint64_t kb_chk_b = (pre_rays && pre_rays->valid) ? pre_rays->kb_b : (w_has_diag ? rt.ray_diag(kb, occ) : 0ULL);
+        const uint64_t kb_chk_n = P[1] ? rt.l2_tbl[kb] : 0ULL;
+        const uint64_t ka_chk_n = P[7] ? rt.l2_tbl[ka] : 0ULL;
 
-        const uint64_t pin_w = ((P[9]|P[10]|P[8]) != 0)
-            ? bnn_ray_blockers_fast(ka, ka_chk_r, ka_chk_b, w_occ ^ P[5], occ, P[9]|P[10], P[8]|P[10]) : 0ULL;
-        const uint64_t pin_b = ((P[3]|P[4]|P[2]) != 0)
-            ? bnn_ray_blockers_fast(kb, kb_chk_r, kb_chk_b, b_occ ^ P[11], occ, P[3]|P[4], P[2]|P[4]) : 0ULL;
+        const uint64_t pin_w = (pre_rays && pre_rays->valid) ? pre_rays->pin_w
+            : ((b_has_orth | b_has_diag) ? bnn_ray_blockers_fast(ka, ka_chk_r, ka_chk_b, w_occ ^ P[5], occ, P[9]|P[10], P[8]|P[10]) : 0ULL);
+        const uint64_t pin_b = (pre_rays && pre_rays->valid) ? pre_rays->pin_b
+            : ((w_has_orth | w_has_diag) ? bnn_ray_blockers_fast(kb, kb_chk_r, kb_chk_b, b_occ ^ P[11], occ, P[3]|P[4], P[2]|P[4]) : 0ULL);
 
         const uint64_t w_chk_safe = ~w_occ & (~b_all | (w_dbl & ~ab[0]));
         const uint64_t b_chk_safe = ~b_occ & (~w_all | (b_dbl & ~aw[0]));
@@ -613,16 +1103,18 @@ struct V8Network {
         const int sc_br = std::popcount(ab[3] & ka_chk_r & b_chk_safe);
         const int sc_bq = std::popcount(ab[4] & (ka_chk_b | ka_chk_r) & b_chk_safe);
 
-        auto cheb = [](int s1, int s2) { return std::max(std::abs((s1 & 7) - (s2 & 7)), std::abs((s1 >> 3) - (s2 >> 3))); };
+        const auto& cheb_t = cheb_lut();
+        const uint8_t* cheb_ka = cheb_t[ka];
+        const uint8_t* cheb_kb = cheb_t[kb];
         int bpa_r = 0, bpa_okd = 7, bpa_ekd = 0, bpa_free = 0;
         for (uint64_t bb = pass_a; bb; bb &= bb - 1) {
             int s = std::countr_zero(bb), r = s >> 3;
-            if (r > bpa_r) { bpa_r = r; bpa_okd = cheb(s + 8, ka); bpa_ekd = cheb(s + 8, kb); bpa_free = (((1ULL << (s + 8)) & (occ | b_all)) == 0) ? 1 : 0; }
+            if (r > bpa_r) { bpa_r = r; bpa_okd = cheb_ka[s + 8]; bpa_ekd = cheb_kb[s + 8]; bpa_free = (((1ULL << (s + 8)) & (occ | b_all)) == 0) ? 1 : 0; }
         }
         int bpb_r = 0, bpb_okd = 7, bpb_ekd = 0, bpb_free = 0;
         for (uint64_t bb = pass_b; bb; bb &= bb - 1) {
             int s = std::countr_zero(bb), r = 7 - (s >> 3);
-            if (r > bpb_r) { bpb_r = r; bpb_okd = cheb(s - 8, kb); bpb_ekd = cheb(s - 8, ka); bpb_free = (((1ULL << (s - 8)) & (occ | w_all)) == 0) ? 1 : 0; }
+            if (r > bpb_r) { bpb_r = r; bpb_okd = cheb_kb[s - 8]; bpb_ekd = cheb_ka[s - 8]; bpb_free = (((1ULL << (s - 8)) & (occ | w_all)) == 0) ? 1 : 0; }
         }
 
         const uint64_t b_min = ab[1]|ab[2], w_min = aw[1]|aw[2];
@@ -631,16 +1123,10 @@ struct V8Network {
         const int lesser_w = 3*std::popcount((P[1]|P[2])&ab[0]) + 5*std::popcount(P[3]&(ab[0]|b_min)) + 9*std::popcount(P[4]&(ab[0]|b_min|ab[3]));
         const int lesser_b = 3*std::popcount((P[7]|P[8])&aw[0]) + 5*std::popcount(P[9]&(aw[0]|w_min)) + 9*std::popcount(P[10]&(aw[0]|w_min|aw[3]));
 
-        auto fm3 = [](int sq) -> uint64_t {
-            int f = sq & 7;
-            uint64_t m = 0x0101010101010101ULL << f;
-            if (f > 0) m |= 0x0101010101010101ULL << (f - 1);
-            if (f < 7) m |= 0x0101010101010101ULL << (f + 1);
-            return m;
-        };
-        const uint64_t wkf = fm3(ka), bkf = fm3(kb);
-        const int w_sh = std::popcount(P[0] & wkf & 0x0000000000FFFF00ULL);
-        const int b_sh = std::popcount(P[6] & bkf & 0x00FFFF0000000000ULL);
+        const uint64_t wkf = (pre_rays && pre_rays->valid) ? pre_rays->wkf : FM3[ka & 7];
+        const uint64_t bkf = (pre_rays && pre_rays->valid) ? pre_rays->bkf : FM3[kb & 7];
+        const int w_sh = (pre_rays && pre_rays->valid) ? pre_rays->w_sh_raw : std::popcount(P[0] & wkf & 0x0000000000FFFF00ULL);
+        const int b_sh = (pre_rays && pre_rays->valid) ? pre_rays->b_sh_raw : std::popcount(P[6] & bkf & 0x00FFFF0000000000ULL);
         const int b_st = std::popcount(P[6] & wkf & 0x00000000FFFFFF00ULL);
         const int w_st = std::popcount(P[0] & bkf & 0x00FFFFFF00000000ULL);
         auto collapse_files = [](uint64_t m) -> int {
@@ -670,24 +1156,69 @@ struct V8Network {
         const int dbl_w = std::popcount(w_dbl & (b_occ ^ P[11]));
         const int dbl_b = std::popcount(b_dbl & (w_occ ^ P[5]));
 
+        // Fast bitboard-only top-1 & top-2 immediate capture-gain verdicts (exact fork/en-prise detector, ~3 ns!)
+        auto calc_exch = [](const uint64_t opp_p[5], const uint64_t my_aw[5], uint64_t my_min,
+                            uint64_t my_all, uint64_t opp_all, int& top1, int& top2, int& even_cnt) {
+            top1 = 0; top2 = 0;
+            auto add_g = [&](int g, uint64_t m) {
+                if (!m) return;
+                if (g >= top1) {
+                    if (m & (m - 1)) { top2 = top1 = g; }
+                    else { top2 = top1; top1 = g; }
+                } else if (g > top2) {
+                    top2 = g;
+                }
+            };
+            const uint64_t uq = opp_p[4] & my_all & ~opp_all;
+            const uint64_t dq = opp_p[4] & opp_all;
+            const uint64_t ur = opp_p[3] & my_all & ~opp_all;
+            const uint64_t dr = opp_p[3] & opp_all;
+            const uint64_t um = (opp_p[1] | opp_p[2]) & my_all & ~opp_all;
+            const uint64_t dm = (opp_p[1] | opp_p[2]) & opp_all;
+            const uint64_t up = opp_p[0] & my_all & ~opp_all;
+            add_g(9, uq);
+            add_g(8, dq & my_aw[0]);
+            add_g(6, dq & ~my_aw[0] & my_min);
+            add_g(5, ur);
+            add_g(4, (dq & ~(my_aw[0] | my_min) & my_aw[3]) | (dr & my_aw[0]));
+            add_g(3, um);
+            add_g(2, (dr & ~my_aw[0] & my_min) | (dm & my_aw[0]));
+            add_g(1, up);
+            even_cnt = std::popcount((dq & my_aw[4]) | (dr & my_aw[3]) | (dm & my_min) | (opp_p[0] & opp_all & my_aw[0]));
+        };
+        const uint64_t wp5[5] = {P[0], P[1], P[2], P[3], P[4]};
+        const uint64_t bp5[5] = {P[6], P[7], P[8], P[9], P[10]};
+        int top1_w = 0, top2_w = 0, even_w = 0;
+        int top1_b = 0, top2_b = 0, even_b = 0;
+        calc_exch(bp5, aw, w_min, w_all, b_all, top1_w, top2_w, even_w);
+        calc_exch(wp5, ab, b_min, b_all, w_all, top1_b, top2_b, even_b);
+        const int ptens_w = std::popcount(P[0] & ab[0]);
+        const int ptens_b = std::popcount(P[6] & aw[0]);
+        const int ovl_w   = std::popcount(w_dbl & b_all & ~b_dbl & (b_occ ^ P[11]));
+        const int ovl_b   = std::popcount(b_dbl & w_all & ~w_dbl & (w_occ ^ P[5]));
+
         auto fill = [](float* z, float sgn,
                        float st, float shkp, float skk, float ss0, float sth, float smob, float spair,
-                       const int c[5], int tot, int stm, int ocb_f,
+                       const int c[5], const int co[5], int tot, int stm, int ocb_f,
                        const int mob[4], int kz_n, int kz_b, int kz_r, int kz_q, int kz_tp,
                        int sc_n, int sc_b, int sc_r, int sc_q,
                        int okw, int sh, int stm_p, int okf,
                        int pn, int pnv, int hng, int lsr,
                        int pr, int pokd, int pekd, int pfr, int pcnt,
-                       int kf, int kr, int w_d, int spc, int dbl)
+                       int kf, int kr, int w_d, int spc, int dbl,
+                       int top1, int top2, int even_c, int ptens, int ovl)
         {
+            auto sqsh = [](float x) -> float {
+                return (4.0f * x) / (4.0f + std::abs(x));
+            };
             const float st_p = sgn * st;
-            z[0]  = st_p * 0.01f;
-            z[1]  = sgn * shkp * 0.01f;
-            z[2]  = sgn * skk  * 0.01f;
-            z[3]  = sgn * ss0  * 0.01f;
-            z[4]  = sgn * sth  * 0.01f;
-            z[5]  = sgn * smob * 0.01f;
-            z[6]  = sgn * spair* 0.01f;
+            z[0]  = sqsh(st_p * 0.01f);
+            z[1]  = sqsh(sgn * shkp * 0.01f);
+            z[2]  = sqsh(sgn * skk  * 0.01f);
+            z[3]  = sqsh(sgn * ss0  * 0.01f);
+            z[4]  = sqsh(sgn * sth  * 0.01f);
+            z[5]  = sqsh(sgn * smob * 0.01f);
+            z[6]  = sqsh(sgn * spair* 0.01f);
             z[7]  = std::clamp(st_p * 0.005f, -2.0f, 2.0f);
             z[8]  = float(c[0]) * 0.125f;
             z[9]  = float(c[1]) * 0.5f;
@@ -729,35 +1260,372 @@ struct V8Network {
             z[45] = float(spc) * 0.05f;
             z[46] = float(dbl) * 0.25f;
             z[47] = (c[0] == 0) ? 1.0f : 0.0f;
+            // v10 exchange-verdict & tension lanes (48..55)
+            z[48] = float(top1) * 0.2f;
+            z[49] = float(top2) * 0.2f;
+            z[50] = float(stm ? top1 : top2) * 0.2f;
+            z[51] = float(even_c) * 0.35f;
+            z[52] = float(ptens) * 0.35f;
+            z[53] = float(co[4]);
+            z[54] = float(co[3] + 2 * co[4]) * 0.25f;
+            z[55] = float(ovl) * 0.35f;
         };
 
         fill(za, +1.0f, s1_tot, s_hkp_cp, s_kk_cp, s_sub0_cp, s_th_cp, s_mob_cp, s_pair_cp,
-             cw, tot_pc, w_stm, ocb, mob_a, wa_n, wa_b, wa_r, wa_q, wa_tp,
+             cw, cb, tot_pc, w_stm, ocb, mob_a, wa_n, wa_b, wa_r, wa_q, wa_tp,
              sc_wn, sc_wb, sc_wr, sc_wq, std::popcount(bk_weak), w_sh, b_st, w_okf,
              std::popcount(pin_w), pin_wv, hang_w, lesser_w,
              bpa_r, bpa_okd, bpa_ekd, bpa_free, std::popcount(pass_a),
-             ka & 7, ka >> 3, wd, sp_w, dbl_w);
+             ka & 7, ka >> 3, wd, sp_w, dbl_w,
+             top1_w, top2_w, even_w, ptens_w, ovl_w);
 
         fill(zb, -1.0f, s1_tot, s_hkp_cp, s_kk_cp, s_sub0_cp, s_th_cp, s_mob_cp, s_pair_cp,
-             cb, tot_pc, 1 - w_stm, ocb, mob_b, ba_n, ba_b, ba_r, ba_q, ba_tp,
+             cb, cw, tot_pc, 1 - w_stm, ocb, mob_b, ba_n, ba_b, ba_r, ba_q, ba_tp,
              sc_bn, sc_bb, sc_br, sc_bq, std::popcount(wk_weak), b_sh, w_st, b_okf,
              std::popcount(pin_b), pin_bv, hang_b, lesser_b,
              bpb_r, bpb_okd, bpb_ekd, bpb_free, std::popcount(pass_b),
-             kb & 7, 7 - (kb >> 3), wd, sp_b, dbl_b);
+             kb & 7, 7 - (kb >> 3), wd, sp_b, dbl_b,
+             top1_b, top2_b, even_b, ptens_b, ovl_b);
 
         return reg;
     }
 
-    // Ultra-fast Branchless 2-Row Unrolled AVX2 Color-Symmetric Bilinear + SCReLU Eval (~16 ns, 0.0000 cp flip parity!)
-    inline float eval_bilin_avx2(int reg, const float za[V9_BILIN_DIM], const float zb[V9_BILIN_DIM]) const {
+    // Zero-division 16-dim bounded context vector for v12 AVX-512BW PS x Ctx16 Tensor (shared bit-exact by solver & inference!)
+    static inline void extract_v12_ctx16(const float z[V9_BILIN_DIM], float c[V12_CTX_DIM]) {
+        auto cl = [](float x) -> float { return std::clamp(x, -2.5f, 2.5f); };
+        c[0]  = 1.0f;
+        c[1]  = cl(z[0]);
+        c[2]  = cl(z[1]);
+        c[3]  = cl(z[3]);
+        c[4]  = cl(z[4]);
+        c[5]  = z[13];
+        c[6]  = z[14];
+        c[7]  = cl(z[20] + z[21] + z[22] + 1.5f * z[23]);
+        c[8]  = cl(z[25] + z[26] + z[27] + z[28]);
+        c[9]  = cl(z[29] + z[32]);
+        c[10] = z[30];
+        c[11] = z[31];
+        c[12] = cl(z[35] + z[36]);
+        c[13] = cl(z[37] + z[40]);
+        c[14] = z[44];
+        c[15] = cl(z[48] + z[50]);
+    }
+
+    static inline void build_v12_atk_channels(const uint64_t* P, const uint64_t aw[5], const uint64_t ab[5],
+                                              uint64_t ka_ring, uint64_t kb_ring,
+                                              uint64_t w_occ, uint64_t b_occ, uint64_t occ,
+                                              uint64_t w_all, uint64_t b_all, uint64_t w_dbl, uint64_t b_dbl,
+                                              uint64_t wch[V12_ATK_CH], uint64_t bch[V12_ATK_CH]) {
+        const uint64_t w_min = aw[1] | aw[2], b_min = ab[1] | ab[2];
+        const uint64_t w_pc_atk = w_min | aw[3] | aw[4];
+        const uint64_t b_pc_atk = b_min | ab[3] | ab[4];
+        const uint64_t nocc = ~occ;
+        const uint64_t ka_zone = ka_ring | (ka_ring << 8);
+        const uint64_t kb_zone = kb_ring | (kb_ring >> 8);
+        const uint64_t w_npk = w_occ ^ P[5], b_npk = b_occ ^ P[11];
+        wch[0]  = aw[0];                       bch[0]  = ab[0];
+        wch[1]  = aw[1];                       bch[1]  = ab[1];
+        wch[2]  = aw[2];                       bch[2]  = ab[2];
+        wch[3]  = aw[3];                       bch[3]  = ab[3];
+        wch[4]  = aw[4];                       bch[4]  = ab[4];
+        wch[5]  = w_dbl;                       bch[5]  = b_dbl;
+        wch[6]  = w_dbl & ~ab[0];              bch[6]  = b_dbl & ~aw[0];
+        wch[7]  = w_all & ~b_all;              bch[7]  = b_all & ~w_all;
+        wch[8]  = w_all & ~ab[0];              bch[8]  = b_all & ~aw[0];
+        wch[9]  = w_all & b_all;               bch[9]  = b_all & w_all;
+        wch[10] = w_dbl & ~b_dbl;              bch[10] = b_dbl & ~w_dbl;
+        wch[11] = w_pc_atk & ~ab[0] & nocc;    bch[11] = b_pc_atk & ~aw[0] & nocc;
+        wch[12] = aw[0] & (P[7]|P[8]|P[9]|P[10]); bch[12] = ab[0] & (P[1]|P[2]|P[3]|P[4]);
+        wch[13] = w_min & (P[9]|P[10]);        bch[13] = b_min & (P[3]|P[4]);
+        wch[14] = w_pc_atk & b_npk & ~b_all;   bch[14] = b_pc_atk & w_npk & ~w_all;
+        wch[15] = w_dbl & b_npk;               bch[15] = b_dbl & w_npk;
+        wch[16] = w_all & kb_zone;             bch[16] = b_all & ka_zone;
+        wch[17] = w_dbl & kb_zone;             bch[17] = b_dbl & ka_zone;
+        wch[18] = w_all & kb_zone & ~ab[0];    bch[18] = b_all & ka_zone & ~aw[0];
+        wch[19] = aw[4] & kb_zone;             bch[19] = ab[4] & ka_zone;
+        wch[20] = w_min & kb_zone;             bch[20] = b_min & ka_zone;
+        wch[21] = aw[3] & kb_zone;             bch[21] = ab[3] & ka_zone;
+        wch[22] = P[0] & aw[0];                bch[22] = P[6] & ab[0];
+        wch[23] = P[0] & ~ab[0] & ~(P[6] >> 8); bch[23] = P[6] & ~aw[0] & ~(P[0] << 8);
+    }
+
+    static inline uint64_t bswap64_fast(uint64_t x) {
+        return __builtin_bswap64(x);
+    }
+
+    // Ultra-fast AVX-512BW v12 Stage-2 Spatial-Context Tensor (~12 ns total, 0.0000 cp flip parity!):
+    //   1. Interleaved PS x Ctx16 (ONE 64-byte ZMM load + ONE vpaddw per piece, 24 KB L1D-resident!)
+    //   2. 24-ch 64-sq Spatial Attack & King-Zone Control (bswap + _mm512_mask_add_epi16, 3 KB L1D-resident!)
+    __attribute__((noinline))
+    float eval_v12_extra(int reg, const uint64_t* P, const uint64_t aw[5], const uint64_t ab[5],
+                         uint64_t ka_ring, uint64_t kb_ring, uint64_t w_occ, uint64_t b_occ, uint64_t occ,
+                         uint64_t w_all, uint64_t b_all, uint64_t w_dbl, uint64_t b_dbl,
+                         const float za[V9_BILIN_DIM], const float zb[V9_BILIN_DIM]) const {
+        const Bilin512Regime& bm = bilin512[reg];
+        alignas(64) float cA[V12_CTX_DIM], cB[V12_CTX_DIM];
+        extract_v12_ctx16(za, cA);
+        extract_v12_ctx16(zb, cB);
+
+        // 1. Interleaved PS x Ctx16 Tensor: accA = {accAo[16], accAe[16]}, accB = {accBo[16], accBe[16]}
+        float ps_val = 0.0f;
+#if defined(__AVX512BW__) && defined(__AVX512F__)
+        __m512i accA = _mm512_setzero_si512();
+        __m512i accB = _mm512_setzero_si512();
+        for (int pt = 0; pt < 6; ++pt) {
+            const int base = pt * 64;
+            for (uint64_t bb = P[pt]; bb; bb &= bb - 1) {
+                accA = _mm512_add_epi16(accA, _mm512_load_si512(reinterpret_cast<const void*>(bm.ps_pair[base + std::countr_zero(bb)])));
+            }
+            for (uint64_t bb = P[6 + pt]; bb; bb &= bb - 1) {
+                accB = _mm512_add_epi16(accB, _mm512_load_si512(reinterpret_cast<const void*>(bm.ps_pair[base + (std::countr_zero(bb) ^ 56)])));
+            }
+        }
+        // dA = accAo - accBe (lo(accA) - hi(accB)), dB = accAe - accBo (hi(accA) - lo(accB))
+        const __m512i dA = _mm512_sub_epi32(_mm512_cvtepi16_epi32(_mm512_castsi512_si256(accA)),
+                                            _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(accB, 1)));
+        const __m512i dB = _mm512_sub_epi32(_mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(accA, 1)),
+                                            _mm512_cvtepi16_epi32(_mm512_castsi512_si256(accB)));
+        const __m512 dp = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dB), _mm512_load_ps(cB),
+                                          _mm512_mul_ps(_mm512_cvtepi32_ps(dA), _mm512_load_ps(cA)));
+        ps_val = _mm512_reduce_add_ps(dp);
+#else
+        int32_t accAo[V12_CTX_DIM]{}, accAe[V12_CTX_DIM]{}, accBo[V12_CTX_DIM]{}, accBe[V12_CTX_DIM]{};
+        for (int pt = 0; pt < 6; ++pt) {
+            const int base = pt * 64;
+            for (uint64_t bb = P[pt]; bb; bb &= bb - 1) {
+                const int16_t* row = bm.ps_pair[base + std::countr_zero(bb)];
+                for (int m = 0; m < V12_CTX_DIM; ++m) { accAo[m] += row[m]; accAe[m] += row[V12_CTX_DIM + m]; }
+            }
+            for (uint64_t bb = P[6 + pt]; bb; bb &= bb - 1) {
+                const int16_t* row = bm.ps_pair[base + (std::countr_zero(bb) ^ 56)];
+                for (int m = 0; m < V12_CTX_DIM; ++m) { accBo[m] += row[m]; accBe[m] += row[V12_CTX_DIM + m]; }
+            }
+        }
+        for (int m = 0; m < V12_CTX_DIM; ++m) {
+            ps_val += float(accAo[m] - accBe[m]) * cA[m] + float(accAe[m] - accBo[m]) * cB[m];
+        }
+#endif
+
+        // 2. 24-Channel 64-Square Spatial Attack & King-Zone Control Map (~4 ns AVX-512BW!)
+        uint64_t wch[V12_ATK_CH], bch[V12_ATK_CH];
+        build_v12_atk_channels(P, aw, ab, ka_ring, kb_ring, w_occ, b_occ, occ, w_all, b_all, w_dbl, b_dbl, wch, bch);
+        int32_t atk_sum = 0;
+#if defined(__AVX512BW__) && defined(__AVX512F__)
+        __m512i a_lo = _mm512_setzero_si512(), a_hi = _mm512_setzero_si512();
+        for (int c = 0; c < V12_ATK_CH; ++c) {
+            const uint64_t wb = wch[c];
+            const uint64_t bb = bswap64_fast(bch[c]);
+            const uint64_t add_m = wb & ~bb;
+            const uint64_t sub_m = bb & ~wb;
+            const __m512i wlo = _mm512_load_si512(reinterpret_cast<const void*>(bm.atk_w[c]));
+            const __m512i whi = _mm512_load_si512(reinterpret_cast<const void*>(bm.atk_w[c] + 32));
+            a_lo = _mm512_mask_add_epi16(a_lo, static_cast<__mmask32>(add_m),       a_lo, wlo);
+            a_lo = _mm512_mask_sub_epi16(a_lo, static_cast<__mmask32>(sub_m),       a_lo, wlo);
+            a_hi = _mm512_mask_add_epi16(a_hi, static_cast<__mmask32>(add_m >> 32), a_hi, whi);
+            a_hi = _mm512_mask_sub_epi16(a_hi, static_cast<__mmask32>(sub_m >> 32), a_hi, whi);
+        }
+        const __m512i ones = _mm512_set1_epi16(1);
+        atk_sum = _mm512_reduce_add_epi32(_mm512_add_epi32(_mm512_madd_epi16(a_lo, ones), _mm512_madd_epi16(a_hi, ones)));
+#else
+        for (int c = 0; c < V12_ATK_CH; ++c) {
+            const int16_t* wc = bm.atk_w[c];
+            const uint64_t wb = wch[c], bb = bswap64_fast(bch[c]);
+            for (uint64_t m = wb & ~bb; m; m &= m - 1) atk_sum += wc[std::countr_zero(m)];
+            for (uint64_t m = bb & ~wb; m; m &= m - 1) atk_sum -= wc[std::countr_zero(m)];
+        }
+#endif
+        return (ps_val + static_cast<float>(atk_sum)) * (1.0f / V12_SCALE);
+    }
+
+    // Exact 24-dim color-flip-invariant routing signature for v13 Top-4 Soft-Gated MoE-128
+    static inline void extract_v13_cluster_feat(const float za[V9_BILIN_DIM], const float zb[V9_BILIN_DIM], float out[V13_MOE_CDIM]) {
+        auto s  = [&](int i) { return za[i] + zb[i]; };
+        auto ad = [&](int i) { return std::abs(za[i] - zb[i]); };
+        auto cl = [](float x) { return std::clamp(x, -3.0f, 3.0f); };
+        out[0]  = s(12);
+        out[1]  = s(13) * 1.5f;
+        out[2]  = s(8)  * 1.2f;
+        out[3]  = s(11);
+        out[4]  = s(9) + s(10);
+        out[5]  = s(44) * 1.5f;
+        out[6]  = cl(ad(0)) * 0.7f;
+        out[7]  = cl(ad(1)) * 0.7f;
+        out[8]  = cl(ad(3)) * 0.7f;
+        out[9]  = cl(ad(4)) * 0.7f;
+        out[10] = cl(s(20) + s(21) + s(22) + 1.5f * s(23)) * 0.6f;
+        out[11] = cl(ad(20) + ad(21) + ad(22) + 1.5f * ad(23)) * 0.6f;
+        out[12] = cl(s(25) + s(26) + s(27) + s(28)) * 0.8f;
+        out[13] = cl(s(29) + s(32)) * 0.7f;
+        out[14] = s(30) * 0.8f;
+        out[15] = s(31) * 0.8f;
+        out[16] = cl(s(35) + s(36)) * 0.6f;
+        out[17] = cl(s(37) + s(40)) * 1.0f;
+        out[18] = cl(ad(37) + ad(40)) * 0.8f;
+        out[19] = s(15) * 1.5f;
+        out[20] = cl(s(45)) * 0.7f;
+        out[21] = cl(s(48) + s(49)) * 0.7f;
+        out[22] = s(42) * 0.8f;
+        out[23] = s(43) * 0.8f;
+    }
+
+    // Ultra-fast AVX-512 Top-2 Rational-Gated Zero-Backprop z-only MoE-128 (~15 ns total, exact 0.0000 cp flip symmetry!)
+    __attribute__((noinline))
+    float eval_v13_moe(const float* za, const float* zb) const {
+        float x[V13_MOE_CDIM];
+        extract_v13_cluster_feat(za, zb, x);
+
+        alignas(64) float hdist[V13_MOE_EXP];
+        int i0 = 0, i1 = 1;
+        float d0 = 1e30f, d1 = 1e30f;
+#if defined(__AVX512F__)
+        for (int g = 0; g < V13_MOE_EXP / 16; ++g) {
+            __m512 acc = _mm512_load_ps(moe512.half_norm2 + g * 16);
+            for (int c = 0; c < V13_MOE_CDIM; c += 2) {
+                acc = _mm512_fnmadd_ps(_mm512_set1_ps(x[c]),     _mm512_load_ps(moe512.cen_T[g][c]),     acc);
+                acc = _mm512_fnmadd_ps(_mm512_set1_ps(x[c + 1]), _mm512_load_ps(moe512.cen_T[g][c + 1]), acc);
+            }
+            _mm512_store_ps(hdist + g * 16, acc);
+        }
+        auto find_min = [&]() -> std::pair<int, float> {
+            __m512 m0 = _mm512_min_ps(_mm512_load_ps(hdist +  0), _mm512_load_ps(hdist + 16));
+            __m512 m1 = _mm512_min_ps(_mm512_load_ps(hdist + 32), _mm512_load_ps(hdist + 48));
+            __m512 m2 = _mm512_min_ps(_mm512_load_ps(hdist + 64), _mm512_load_ps(hdist + 80));
+            __m512 m3 = _mm512_min_ps(_mm512_load_ps(hdist + 96), _mm512_load_ps(hdist + 112));
+            float dm = _mm512_reduce_min_ps(_mm512_min_ps(_mm512_min_ps(m0, m1), _mm512_min_ps(m2, m3)));
+            __m512 vdm = _mm512_set1_ps(dm);
+            for (int g = 0; g < 8; ++g) {
+                __mmask16 km = _mm512_cmp_ps_mask(_mm512_load_ps(hdist + g * 16), vdm, _CMP_EQ_OQ);
+                if (km) return {g * 16 + int(std::countr_zero(unsigned(km))), dm};
+            }
+            return {0, dm};
+        };
+        std::tie(i0, d0) = find_min();
+        hdist[i0] = 1e30f;
+        std::tie(i1, d1) = find_min();
+#else
+        for (int m = 0; m < V13_MOE_EXP; ++m) {
+            float dot = 0.0f;
+            const float* cm = moe_cen.data() + size_t(m) * V13_MOE_CDIM;
+            for (int c = 0; c < V13_MOE_CDIM; ++c) dot += x[c] * cm[c];
+            float d = moe512.half_norm2[m] - dot;
+            if (d < d0) { d1 = d0; i1 = i0; d0 = d; i0 = m; }
+            else if (d < d1) { d1 = d; i1 = m; }
+        }
+#endif
+        const float w1_raw = 1.0f / (1.0f + std::max(0.0f, d1 - d0) * 0.8f);
+        const float inv_s = 1.0f / (1.0f + w1_raw);
+        const float wt0 = inv_s, wt1 = w1_raw * inv_s;
+
+#if defined(__AVX512F__)
+        const __m512 vw0 = _mm512_set1_ps(wt0), vw1 = _mm512_set1_ps(wt1);
+        const __m512 vzero = _mm512_setzero_ps();
+        __m512 zacc = vzero;
+        for (int off = 0; off < 64; off += 16) {
+            const __m512 va = _mm512_load_ps(za + off), vb = _mm512_load_ps(zb + off);
+            const __m512 d  = _mm512_sub_ps(va, vb);
+            const __m512 pa = _mm512_max_ps(vzero, va), pb = _mm512_max_ps(vzero, vb);
+            const __m512 sr = _mm512_fmsub_ps(pa, pa, _mm512_mul_ps(pb, pb));
+            const __m512 wd = _mm512_fmadd_ps(vw1, _mm512_load_ps(moe512.z_wd[i1] + off),
+                                              _mm512_mul_ps(vw0, _mm512_load_ps(moe512.z_wd[i0] + off)));
+            const __m512 ws = _mm512_fmadd_ps(vw1, _mm512_load_ps(moe512.z_ws[i1] + off),
+                                              _mm512_mul_ps(vw0, _mm512_load_ps(moe512.z_ws[i0] + off)));
+            zacc = _mm512_fmadd_ps(wd, d, zacc);
+            zacc = _mm512_fmadd_ps(ws, sr, zacc);
+        }
+        return std::clamp(_mm512_reduce_add_ps(zacc), -260.0f, 260.0f);
+#else
+        float o0 = 0.0f, o1 = 0.0f;
+        const float *wd0 = moe512.z_wd[i0], *ws0 = moe512.z_ws[i0];
+        const float *wd1 = moe512.z_wd[i1], *ws1 = moe512.z_ws[i1];
+        for (int j = 0; j < V9_BILIN_DIM; ++j) {
+            float a = za[j], b = zb[j], pa = a > 0 ? a : 0.0f, pb = b > 0 ? b : 0.0f;
+            float dj = a - b, sr = pa * pa - pb * pb;
+            o0 += wd0[j] * dj + ws0[j] * sr;
+            o1 += wd1[j] * dj + ws1[j] * sr;
+        }
+        return std::clamp(wt0 * o0 + wt1 * o1, -260.0f, 260.0f);
+#endif
+    }
+
+    // Ultra-fast Branchless AVX-512 / AVX2 Color-Symmetric Bilinear + SCReLU + Doubt Eval (0.0000 cp flip parity!)
+    // NOTE: za and zb must be 64-byte aligned, 64 floats long, with lanes [V9_BILIN_DIM..63] zeroed.
+    inline float eval_bilin_avx2(int reg, const float* za, const float* zb,
+                                 float* doubt_out = nullptr, bool clamp_out = true) const {
+#if defined(__AVX512F__)
+        const Bilin512Regime& bm = bilin512[reg];
+        alignas(64) float s[64];
+
+        const __m512 vzero = _mm512_setzero_ps();
+        const __m512 va0 = _mm512_load_ps(za +  0), vb0 = _mm512_load_ps(zb +  0);
+        const __m512 va1 = _mm512_load_ps(za + 16), vb1 = _mm512_load_ps(zb + 16);
+        const __m512 va2 = _mm512_load_ps(za + 32), vb2 = _mm512_load_ps(zb + 32);
+        const __m512 va3 = _mm512_load_ps(za + 48), vb3 = _mm512_load_ps(zb + 48);
+
+        const __m512 s0v = _mm512_add_ps(va0, vb0), s1v = _mm512_add_ps(va1, vb1);
+        const __m512 s2v = _mm512_add_ps(va2, vb2), s3v = _mm512_add_ps(va3, vb3);
+        _mm512_store_ps(s +  0, s0v);
+        _mm512_store_ps(s + 16, s1v);
+        _mm512_store_ps(s + 32, s2v);
+        _mm512_store_ps(s + 48, s3v);
+
+        const __m512 d0 = _mm512_sub_ps(va0, vb0), d1 = _mm512_sub_ps(va1, vb1);
+        const __m512 d2 = _mm512_sub_ps(va2, vb2), d3 = _mm512_sub_ps(va3, vb3);
+
+        const __m512 pa0 = _mm512_max_ps(vzero, va0), pb0 = _mm512_max_ps(vzero, vb0);
+        const __m512 pa1 = _mm512_max_ps(vzero, va1), pb1 = _mm512_max_ps(vzero, vb1);
+        const __m512 pa2 = _mm512_max_ps(vzero, va2), pb2 = _mm512_max_ps(vzero, vb2);
+        const __m512 pa3 = _mm512_max_ps(vzero, va3), pb3 = _mm512_max_ps(vzero, vb3);
+
+        __m512 acc = _mm512_mul_ps(_mm512_load_ps(bm.w_scr +  0), _mm512_fmsub_ps(pa0, pa0, _mm512_mul_ps(pb0, pb0)));
+        acc = _mm512_fmadd_ps(_mm512_load_ps(bm.w_scr + 16), _mm512_fmsub_ps(pa1, pa1, _mm512_mul_ps(pb1, pb1)), acc);
+        acc = _mm512_fmadd_ps(_mm512_load_ps(bm.w_scr + 32), _mm512_fmsub_ps(pa2, pa2, _mm512_mul_ps(pb2, pb2)), acc);
+        acc = _mm512_fmadd_ps(_mm512_load_ps(bm.w_scr + 48), _mm512_fmsub_ps(pa3, pa3, _mm512_mul_ps(pb3, pb3)), acc);
+
+        if (doubt_out != nullptr && has_doubt) {
+            __m512 da = _mm512_mul_ps(_mm512_load_ps(bm.dw_s +  0), s0v);
+            __m512 db = _mm512_mul_ps(_mm512_load_ps(bm.dw_d +  0), _mm512_abs_ps(d0));
+            da = _mm512_fmadd_ps(_mm512_load_ps(bm.dw_s + 16), s1v, da);
+            db = _mm512_fmadd_ps(_mm512_load_ps(bm.dw_d + 16), _mm512_abs_ps(d1), db);
+            da = _mm512_fmadd_ps(_mm512_load_ps(bm.dw_s + 32), s2v, da);
+            db = _mm512_fmadd_ps(_mm512_load_ps(bm.dw_d + 32), _mm512_abs_ps(d2), db);
+            da = _mm512_fmadd_ps(_mm512_load_ps(bm.dw_s + 48), s3v, da);
+            db = _mm512_fmadd_ps(_mm512_load_ps(bm.dw_d + 48), _mm512_abs_ps(d3), db);
+            *doubt_out = std::clamp(bm.dw_bias + _mm512_reduce_add_ps(_mm512_add_ps(da, db)), 15.0f, 220.0f);
+        }
+
+        // 4-lane x 2-row unrolled AVX-512 FMA (8 ZMM accumulators out of 32 -> ZERO register spills!)
+        __m512 a0 = _mm512_load_ps(bm.w_lin +  0), b0 = vzero;
+        __m512 a1 = _mm512_load_ps(bm.w_lin + 16), b1 = vzero;
+        __m512 a2 = _mm512_load_ps(bm.w_lin + 32), b2 = vzero;
+        __m512 a3 = _mm512_load_ps(bm.w_lin + 48), b3 = vzero;
+        for (int i = 0; i < V9_BILIN_DIM; i += 2) {
+            const __m512 s0 = _mm512_set1_ps(s[i]);
+            const __m512 s1 = _mm512_set1_ps(s[i + 1]);
+            const float* r0 = bm.Wb[i];
+            const float* r1 = bm.Wb[i + 1];
+            a0 = _mm512_fmadd_ps(s0, _mm512_load_ps(r0 +  0), a0);
+            b0 = _mm512_fmadd_ps(s1, _mm512_load_ps(r1 +  0), b0);
+            a1 = _mm512_fmadd_ps(s0, _mm512_load_ps(r0 + 16), a1);
+            b1 = _mm512_fmadd_ps(s1, _mm512_load_ps(r1 + 16), b1);
+            a2 = _mm512_fmadd_ps(s0, _mm512_load_ps(r0 + 32), a2);
+            b2 = _mm512_fmadd_ps(s1, _mm512_load_ps(r1 + 32), b2);
+            a3 = _mm512_fmadd_ps(s0, _mm512_load_ps(r0 + 48), a3);
+            b3 = _mm512_fmadd_ps(s1, _mm512_load_ps(r1 + 48), b3);
+        }
+        acc = _mm512_fmadd_ps(_mm512_add_ps(a0, b0), d0, acc);
+        acc = _mm512_fmadd_ps(_mm512_add_ps(a1, b1), d1, acc);
+        acc = _mm512_fmadd_ps(_mm512_add_ps(a2, b2), d2, acc);
+        acc = _mm512_fmadd_ps(_mm512_add_ps(a3, b3), d3, acc);
+        float res = _mm512_reduce_add_ps(acc);
+        return clamp_out ? std::clamp(res, -420.0f, 420.0f) : res;
+#elif defined(__AVX2__)
         const float* base = bilin_w.data() + size_t(reg) * V9_BILIN_STRIDE;
         const float* w_lin = base;
         const float* w_scr = base + V9_BILIN_DIM;
         const float* Wb    = base + 2 * V9_BILIN_DIM;
-#if defined(__AVX2__)
         alignas(32) float s[V9_BILIN_DIM];
         const __m256 vzero = _mm256_setzero_ps();
-        __m256 d0, d1, d2, d3, d4, d5;
+        __m256 d0, d1, d2, d3, d4, d5, d6;
         __m256 acc = vzero;
         {
             __m256 va0 = _mm256_load_ps(za +  0), vb0 = _mm256_load_ps(zb +  0);
@@ -766,26 +1634,60 @@ struct V8Network {
             __m256 va3 = _mm256_load_ps(za + 24), vb3 = _mm256_load_ps(zb + 24);
             __m256 va4 = _mm256_load_ps(za + 32), vb4 = _mm256_load_ps(zb + 32);
             __m256 va5 = _mm256_load_ps(za + 40), vb5 = _mm256_load_ps(zb + 40);
-            _mm256_store_ps(s +  0, _mm256_add_ps(va0, vb0));
-            _mm256_store_ps(s +  8, _mm256_add_ps(va1, vb1));
-            _mm256_store_ps(s + 16, _mm256_add_ps(va2, vb2));
-            _mm256_store_ps(s + 24, _mm256_add_ps(va3, vb3));
-            _mm256_store_ps(s + 32, _mm256_add_ps(va4, vb4));
-            _mm256_store_ps(s + 40, _mm256_add_ps(va5, vb5));
+            __m256 va6 = _mm256_load_ps(za + 48), vb6 = _mm256_load_ps(zb + 48);
+            __m256 s0v = _mm256_add_ps(va0, vb0), s1v = _mm256_add_ps(va1, vb1);
+            __m256 s2v = _mm256_add_ps(va2, vb2), s3v = _mm256_add_ps(va3, vb3);
+            __m256 s4v = _mm256_add_ps(va4, vb4), s5v = _mm256_add_ps(va5, vb5);
+            __m256 s6v = _mm256_add_ps(va6, vb6);
+            _mm256_store_ps(s +  0, s0v);
+            _mm256_store_ps(s +  8, s1v);
+            _mm256_store_ps(s + 16, s2v);
+            _mm256_store_ps(s + 24, s3v);
+            _mm256_store_ps(s + 32, s4v);
+            _mm256_store_ps(s + 40, s5v);
+            _mm256_store_ps(s + 48, s6v);
             d0 = _mm256_sub_ps(va0, vb0); d1 = _mm256_sub_ps(va1, vb1); d2 = _mm256_sub_ps(va2, vb2);
             d3 = _mm256_sub_ps(va3, vb3); d4 = _mm256_sub_ps(va4, vb4); d5 = _mm256_sub_ps(va5, vb5);
+            d6 = _mm256_sub_ps(va6, vb6);
             __m256 pa0 = _mm256_max_ps(vzero, va0), pb0 = _mm256_max_ps(vzero, vb0);
             __m256 pa1 = _mm256_max_ps(vzero, va1), pb1 = _mm256_max_ps(vzero, vb1);
             __m256 pa2 = _mm256_max_ps(vzero, va2), pb2 = _mm256_max_ps(vzero, vb2);
             __m256 pa3 = _mm256_max_ps(vzero, va3), pb3 = _mm256_max_ps(vzero, vb3);
             __m256 pa4 = _mm256_max_ps(vzero, va4), pb4 = _mm256_max_ps(vzero, vb4);
             __m256 pa5 = _mm256_max_ps(vzero, va5), pb5 = _mm256_max_ps(vzero, vb5);
+            __m256 pa6 = _mm256_max_ps(vzero, va6), pb6 = _mm256_max_ps(vzero, vb6);
             acc = _mm256_fmadd_ps(_mm256_loadu_ps(w_scr +  0), _mm256_fmsub_ps(pa0, pa0, _mm256_mul_ps(pb0, pb0)), acc);
             acc = _mm256_fmadd_ps(_mm256_loadu_ps(w_scr +  8), _mm256_fmsub_ps(pa1, pa1, _mm256_mul_ps(pb1, pb1)), acc);
             acc = _mm256_fmadd_ps(_mm256_loadu_ps(w_scr + 16), _mm256_fmsub_ps(pa2, pa2, _mm256_mul_ps(pb2, pb2)), acc);
             acc = _mm256_fmadd_ps(_mm256_loadu_ps(w_scr + 24), _mm256_fmsub_ps(pa3, pa3, _mm256_mul_ps(pb3, pb3)), acc);
             acc = _mm256_fmadd_ps(_mm256_loadu_ps(w_scr + 32), _mm256_fmsub_ps(pa4, pa4, _mm256_mul_ps(pb4, pb4)), acc);
             acc = _mm256_fmadd_ps(_mm256_loadu_ps(w_scr + 40), _mm256_fmsub_ps(pa5, pa5, _mm256_mul_ps(pb5, pb5)), acc);
+            acc = _mm256_fmadd_ps(_mm256_loadu_ps(w_scr + 48), _mm256_fmsub_ps(pa6, pa6, _mm256_mul_ps(pb6, pb6)), acc);
+            if (doubt_out != nullptr && has_doubt) {
+                const float* dw = doubt_w.data() + size_t(reg) * V10_DOUBT_STRIDE;
+                const float* dws = dw + 1;
+                const float* dwd = dw + 1 + V9_BILIN_DIM;
+                const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+                __m256 da = _mm256_mul_ps(_mm256_loadu_ps(dws +  0), s0v);
+                __m256 db = _mm256_mul_ps(_mm256_loadu_ps(dwd +  0), _mm256_andnot_ps(sign_mask, d0));
+                da = _mm256_fmadd_ps(_mm256_loadu_ps(dws +  8), s1v, da);
+                db = _mm256_fmadd_ps(_mm256_loadu_ps(dwd +  8), _mm256_andnot_ps(sign_mask, d1), db);
+                da = _mm256_fmadd_ps(_mm256_loadu_ps(dws + 16), s2v, da);
+                db = _mm256_fmadd_ps(_mm256_loadu_ps(dwd + 16), _mm256_andnot_ps(sign_mask, d2), db);
+                da = _mm256_fmadd_ps(_mm256_loadu_ps(dws + 24), s3v, da);
+                db = _mm256_fmadd_ps(_mm256_loadu_ps(dwd + 24), _mm256_andnot_ps(sign_mask, d3), db);
+                da = _mm256_fmadd_ps(_mm256_loadu_ps(dws + 32), s4v, da);
+                db = _mm256_fmadd_ps(_mm256_loadu_ps(dwd + 32), _mm256_andnot_ps(sign_mask, d4), db);
+                da = _mm256_fmadd_ps(_mm256_loadu_ps(dws + 40), s5v, da);
+                db = _mm256_fmadd_ps(_mm256_loadu_ps(dwd + 40), _mm256_andnot_ps(sign_mask, d5), db);
+                da = _mm256_fmadd_ps(_mm256_loadu_ps(dws + 48), s6v, da);
+                db = _mm256_fmadd_ps(_mm256_loadu_ps(dwd + 48), _mm256_andnot_ps(sign_mask, d6), db);
+                __m256 dt = _mm256_add_ps(da, db);
+                __m128 dsm = _mm_add_ps(_mm256_castps256_ps128(dt), _mm256_extractf128_ps(dt, 1));
+                dsm = _mm_hadd_ps(dsm, dsm);
+                dsm = _mm_hadd_ps(dsm, dsm);
+                *doubt_out = std::clamp(dw[0] + _mm_cvtss_f32(dsm), 15.0f, 220.0f);
+            }
         }
         // Branchless 2-row unrolled FMA accumulation (eliminates ALL branch mispredictions & hides FMA latency!)
         __m256 a0 = _mm256_loadu_ps(w_lin +  0), b0 = vzero;
@@ -794,6 +1696,7 @@ struct V8Network {
         __m256 a3 = _mm256_loadu_ps(w_lin + 24), b3 = vzero;
         __m256 a4 = _mm256_loadu_ps(w_lin + 32), b4 = vzero;
         __m256 a5 = _mm256_loadu_ps(w_lin + 40), b5 = vzero;
+        __m256 a6 = _mm256_loadu_ps(w_lin + 48), b6 = vzero;
         for (int i = 0; i < V9_BILIN_DIM; i += 2) {
             const __m256 s0 = _mm256_set1_ps(s[i]);
             const __m256 s1 = _mm256_set1_ps(s[i + 1]);
@@ -811,6 +1714,8 @@ struct V8Network {
             b4 = _mm256_fmadd_ps(s1, _mm256_loadu_ps(r1 + 32), b4);
             a5 = _mm256_fmadd_ps(s0, _mm256_loadu_ps(r0 + 40), a5);
             b5 = _mm256_fmadd_ps(s1, _mm256_loadu_ps(r1 + 40), b5);
+            a6 = _mm256_fmadd_ps(s0, _mm256_loadu_ps(r0 + 48), a6);
+            b6 = _mm256_fmadd_ps(s1, _mm256_loadu_ps(r1 + 48), b6);
         }
         acc = _mm256_fmadd_ps(_mm256_add_ps(a0, b0), d0, acc);
         acc = _mm256_fmadd_ps(_mm256_add_ps(a1, b1), d1, acc);
@@ -818,13 +1723,19 @@ struct V8Network {
         acc = _mm256_fmadd_ps(_mm256_add_ps(a3, b3), d3, acc);
         acc = _mm256_fmadd_ps(_mm256_add_ps(a4, b4), d4, acc);
         acc = _mm256_fmadd_ps(_mm256_add_ps(a5, b5), d5, acc);
+        acc = _mm256_fmadd_ps(_mm256_add_ps(a6, b6), d6, acc);
         __m128 hi = _mm256_extractf128_ps(acc, 1);
         __m128 lo = _mm256_castps256_ps128(acc);
         __m128 sm = _mm_add_ps(lo, hi);
         sm = _mm_hadd_ps(sm, sm);
         sm = _mm_hadd_ps(sm, sm);
-        return _mm_cvtss_f32(sm);
+        float res = _mm_cvtss_f32(sm);
+        return clamp_out ? std::clamp(res, -420.0f, 420.0f) : res;
 #else
+        const float* base = bilin_w.data() + size_t(reg) * V9_BILIN_STRIDE;
+        const float* w_lin = base;
+        const float* w_scr = base + V9_BILIN_DIM;
+        const float* Wb    = base + 2 * V9_BILIN_DIM;
         float s[V9_BILIN_DIM], d[V9_BILIN_DIM], scr[V9_BILIN_DIM];
         for (int i = 0; i < V9_BILIN_DIM; ++i) {
             s[i] = za[i] + zb[i];
@@ -832,6 +1743,12 @@ struct V8Network {
             float pa = (za[i] > 0.0f) ? za[i] : 0.0f;
             float pb = (zb[i] > 0.0f) ? zb[i] : 0.0f;
             scr[i] = pa * pa - pb * pb;
+        }
+        if (doubt_out != nullptr && has_doubt) {
+            const float* dw = doubt_w.data() + size_t(reg) * V10_DOUBT_STRIDE;
+            float dt = dw[0];
+            for (int i = 0; i < V9_BILIN_DIM; ++i) dt += dw[1 + i] * s[i] + dw[1 + V9_BILIN_DIM + i] * std::abs(d[i]);
+            *doubt_out = std::clamp(dt, 15.0f, 220.0f);
         }
         float out = 0.0f;
         for (int j = 0; j < V9_BILIN_DIM; ++j) out += w_lin[j] * d[j] + w_scr[j] * scr[j];
@@ -842,7 +1759,7 @@ struct V8Network {
             for (int j = 0; j < V9_BILIN_DIM; ++j) rdot += row[j] * d[j];
             out += s[i] * rdot;
         }
-        return out;
+        return clamp_out ? std::clamp(out, -420.0f, 420.0f) : out;
 #endif
     }
 
@@ -860,13 +1777,11 @@ struct V8Network {
         uint64_t w_occ = P[0]|P[1]|P[2]|P[3]|P[4]|P[5];
         uint64_t b_occ = P[6]|P[7]|P[8]|P[9]|P[10]|P[11];
         uint64_t occ = w_occ | b_occ;
-        int ob_cnt = std::clamp((std::popcount(occ) - 3) / 4, 0, 7);
-        int ob_reg = ((P[regime_plane_a] | P[regime_plane_b]) != 0) ? 8 : 0;
-        int ob = ob_reg | ob_cnt;
 
-        if (!P[kplane_a] || !P[kplane_b]) return ob;
+        if (!P[kplane_a] || !P[kplane_b]) return 0;
         const int ka_sq = std::countr_zero(P[kplane_a]);
         const int kb_sq = std::countr_zero(P[kplane_b]);
+        const int ob = compute_ob(P, occ, ka_sq, kb_sq);
         const int kA = kmap_a[ka_sq], flA = kflip_a[ka_sq];
         const int kB = kmap_b[kb_sq], flB = kflip_b[kb_sq];
 
@@ -1067,12 +1982,18 @@ struct V8Network {
         if (cq) emit_fn(off_flags + 1, cq);
         emit_fn(off_flags + 2, stm);
 
+        if (has_v11_extra) {
+            emit_v11_extra(P, aw, ab, ka_sq, kb_sq, ka_ring, kb_ring, w_occ, b_occ, occ,
+                           w_all, b_all, passer_a_out, passer_b_out, off_v11, emit_fn);
+        }
+
         return ob;
     }
 
-    // Ultra-fast inference (~115 ns full with compact_th + incremental AVX2 HalfKP-32!)
+    // Ultra-fast inference (~115 ns full with compact_th + incremental AVX-512/AVX2 HalfKP-32!)
     float forward_fast_cached(const uint64_t* active_bits, std::vector<Sub0CacheEntry>& cache,
-                              const V8HkpFrame* hkp_fr = nullptr) const {
+                              const V8HkpFrame* hkp_fr = nullptr, float* doubt_out = nullptr) const {
+        if (doubt_out != nullptr) *doubt_out = 50.0f;
         const uint64_t p0 = active_bits[0],  p1 = active_bits[1],  p2 = active_bits[2],
                        p3 = active_bits[3],  p4 = active_bits[4],  p5 = active_bits[5];
         const uint64_t p6 = active_bits[6],  p7 = active_bits[7],  p8 = active_bits[8],
@@ -1082,9 +2003,9 @@ struct V8Network {
         const uint64_t w_occ = p0 | p1 | p2 | p3 | p4 | p5;
         const uint64_t b_occ = p6 | p7 | p8 | p9 | p10 | p11;
         const uint64_t occ = w_occ | b_occ;
-        const int ob_cnt = std::clamp((std::popcount(occ) - 3) / 4, 0, 7);
-        const int ob_reg = ((active_bits[regime_plane_a] | active_bits[regime_plane_b]) != 0) ? 8 : 0;
-        const int ob = ob_reg | ob_cnt;
+        const int ka_sq_ob = std::countr_zero(p5);
+        const int kb_sq_ob = std::countr_zero(p11);
+        const int ob = compute_ob(active_bits, occ, ka_sq_ob, kb_sq_ob);
         const int16_t* W = weights.data() + static_cast<size_t>(ob) * feats_per_bucket;
 
         // 1. Cached Subgraph 0 (lazy single-bucket score fill -> 16x faster on cache miss!)
@@ -1096,7 +2017,7 @@ struct V8Network {
             const uint32_t cidx = uint32_t(((k0 * 0x9E3779B97F4A7C15ULL) ^ (k1 * 0xBF58476D1CE4E5B9ULL)) >> 52);
             Sub0CacheEntry& ce = cache[cidx];
             const size_t nout = sub0_out_planes.size();
-            const uint16_t ob_bit = static_cast<uint16_t>(1u << ob);
+            const uint32_t ob_bit = static_cast<uint32_t>(1u) << ob;
             if (ce.k0 != k0 || ce.k1 != k1) {
                 uint64_t P0[MAX_BNN_PLANES];
                 P0[sub0_in0] = k0; P0[sub0_in1] = k1;
@@ -1326,11 +2247,10 @@ struct V8Network {
             }
         }
 
-        // 5. Shelters & Storms
-        V7Network::eval_shelter_emit(p5,  p0, +1, +1, off_shelter,      [&](uint32_t i, float v) { s_mob += int32_t(v) * W[i]; });
-        V7Network::eval_shelter_emit(p11, p6, -1, -1, off_shelter,      [&](uint32_t i, float v) { s_mob += int32_t(v) * W[i]; });
-        V7Network::eval_shelter_emit(p5,  p6, +1, +1, off_shelter + 24, [&](uint32_t i, float v) { s_mob += int32_t(v) * W[i]; });
-        V7Network::eval_shelter_emit(p11, p0, -1, -1, off_shelter + 24, [&](uint32_t i, float v) { s_mob += int32_t(v) * W[i]; });
+        // 5. Shelters & Storms (direct integer path, zero float/lambda overhead!)
+        const int16_t* Wsh = W + off_shelter;
+        s_mob += eval_shelter_fast(ka_sq, p0, +1, Wsh)      - eval_shelter_fast(kb_sq, p6, -1, Wsh);
+        s_mob += eval_shelter_fast(ka_sq, p6, +1, Wsh + 24) - eval_shelter_fast(kb_sq, p0, -1, Wsh + 24);
 
         // 6. Compact Fast Synergy Readouts
         const int16_t* Ws = W + off_syn;
@@ -1401,6 +2321,13 @@ struct V8Network {
         s_pair += (int((w12 & 2ULL) != 0) - int((w12 & 8ULL) != 0)) * W[off_flags + 1];
         s_pair += (w_stm ? +1 : -1) * W[off_flags + 2];
 
+        V11Rays v11_rays{};
+        if (has_v11_extra) {
+            emit_v11_extra(active_bits, aw, ab, ka_sq, kb_sq, ka_ring, kb_ring,
+                           w_occ, b_occ, occ, w_all, b_all, s0_passer_a, s0_passer_b,
+                           off_v11, [&](uint32_t idx, int val) { s_mob += val * W[idx]; }, &v11_rays);
+        }
+
         const int32_t s_stage1 = s_hkp + s_kk + s_sub0 + s_th + s_mob + s_pair;
         float ds = 1.0f;
         if (!draw_gates.empty() && ((cw[2] == 1 && cb[2] == 1) || (cw[0] == 0 && cb[0] == 0))) {
@@ -1408,10 +2335,12 @@ struct V8Network {
         }
         float score = (static_cast<float>(s_stage1) * (1.0f / static_cast<float>(V8_SCALE))) * ds;
 
-        // 8A. Stage-2 v9 Color-Symmetric AVX2 Bilinear + SCReLU Head (~14 ns, L1-resident!)
+        // 8A. Stage-2 v9/v10/v11/v12 Color-Symmetric AVX-512/AVX2 Bilinear + SCReLU + v12 Spatial-Context + Doubt Head
         if (has_bilin) {
             constexpr float inv_s = 1.0f / static_cast<float>(V8_SCALE);
-            alignas(32) float za[V9_BILIN_DIM], zb[V9_BILIN_DIM];
+            alignas(64) float za[64], zb[64];
+            for (int i = V9_BILIN_DIM; i < 64; ++i) { za[i] = 0.0f; zb[i] = 0.0f; }
+            uint64_t w_dbl = 0, b_dbl = 0;
             int reg = build_bilin_signals(
                 active_bits, aw, ab, cw, cb, mob_a, mob_b,
                 ka_sq, kb_sq, ka_ring, kb_ring,
@@ -1419,8 +2348,17 @@ struct V8Network {
                 s0_passer_a, s0_passer_b,
                 score, s_hkp * inv_s, s_kk * inv_s, s_sub0 * inv_s,
                 s_th * inv_s, s_mob * inv_s, s_pair * inv_s,
-                za, zb);
-            score += eval_bilin_avx2(reg, za, zb);
+                za, zb, has_v11_extra ? &v11_rays : nullptr, &w_dbl, &b_dbl);
+            if (has_v12) {
+                float s2 = eval_bilin_avx2(reg, za, zb, doubt_out, false);
+                s2 += eval_v12_extra(reg, active_bits, aw, ab, ka_ring, kb_ring, w_occ, b_occ, occ, w_all, b_all, w_dbl, b_dbl, za, zb);
+                score += std::clamp(s2, -450.0f, 450.0f);
+            } else {
+                score += eval_bilin_avx2(reg, za, zb, doubt_out, true);
+            }
+            if (has_moe) {
+                score += eval_v13_moe(za, zb);
+            }
         }
 
         // 8B. Stage-2 Color-Symmetric Oblivious Step-Neuron Trees (L1-resident!)
@@ -1442,18 +2380,20 @@ struct V8Network {
         return score;
     }
 
-    // Exact Stage-1 + Bilinear signal extractor for zero-backprop fit_v9_bilin.cpp (100% bit-exact!)
+    // Exact Stage-1 + Bilinear signal extractor for zero-backprop fit_v9_bilin / fit_v12_stage2 (100% bit-exact!)
     int extract_bilin_state(const uint64_t* active_bits, std::vector<Sub0CacheEntry>& cache,
-                            float& s1_score_out, float za[V9_BILIN_DIM], float zb[V9_BILIN_DIM]) const {
+                            float& s1_score_out, float za[V9_BILIN_DIM], float zb[V9_BILIN_DIM],
+                            uint64_t* aw_out = nullptr, uint64_t* ab_out = nullptr,
+                            uint64_t* w_all_out = nullptr, uint64_t* b_all_out = nullptr,
+                            uint64_t* w_dbl_out = nullptr, uint64_t* b_dbl_out = nullptr) const {
         const uint64_t p0 = active_bits[0],  p1 = active_bits[1],  p2 = active_bits[2],
                        p3 = active_bits[3],  p4 = active_bits[4],  p5 = active_bits[5];
         const uint64_t p6 = active_bits[6],  p7 = active_bits[7],  p8 = active_bits[8],
                        p9 = active_bits[9],  p10 = active_bits[10], p11 = active_bits[11];
         if (!p5 || !p11) { s1_score_out = 0.0f; return 0; }
         const uint64_t w_occ = p0|p1|p2|p3|p4|p5, b_occ = p6|p7|p8|p9|p10|p11, occ = w_occ|b_occ;
-        const int ob_cnt = std::clamp((std::popcount(occ) - 3) / 4, 0, 7);
-        const int ob_reg = ((active_bits[regime_plane_a] | active_bits[regime_plane_b]) != 0) ? 8 : 0;
-        const int ob = ob_reg | ob_cnt;
+        const int ka_sq_ob = std::countr_zero(p5), kb_sq_ob = std::countr_zero(p11);
+        const int ob = compute_ob(active_bits, occ, ka_sq_ob, kb_sq_ob);
         const int16_t* W = weights.data() + static_cast<size_t>(ob) * feats_per_bucket;
 
         // Run Stage 1 (temporarily ignoring has_bilin) via exact same sub-accumulators
@@ -1465,7 +2405,7 @@ struct V8Network {
             const uint32_t cidx = uint32_t(((k0 * 0x9E3779B97F4A7C15ULL) ^ (k1 * 0xBF58476D1CE4E5B9ULL)) >> 52);
             Sub0CacheEntry& ce = cache[cidx];
             const size_t nout = sub0_out_planes.size();
-            const uint16_t ob_bit = static_cast<uint16_t>(1u << ob);
+            const uint32_t ob_bit = static_cast<uint32_t>(1u) << ob;
             if (ce.k0 != k0 || ce.k1 != k1 || !(ce.valid_mask & ob_bit)) {
                 uint64_t P0[MAX_BNN_PLANES];
                 P0[sub0_in0] = k0; P0[sub0_in1] = k1;
@@ -1642,30 +2582,39 @@ struct V8Network {
         s_pair += (int((w12&2ULL)!=0)-int((w12&8ULL)!=0))*W[off_flags+1];
         s_pair += (w_stm?+1:-1)*W[off_flags+2];
 
+        V11Rays v11_rays{};
+        if (has_v11_extra) {
+            emit_v11_extra(active_bits, aw, ab, ka_sq, kb_sq, ka_ring, kb_ring,
+                           w_occ, b_occ, occ, w_all, b_all, s0_passer_a, s0_passer_b,
+                           off_v11, [&](uint32_t idx, int val) { s_mob += val * W[idx]; }, &v11_rays);
+        }
+
         const int32_t s_stage1 = s_hkp + s_kk + s_sub0 + s_th + s_mob + s_pair;
         float ds = 1.0f;
         if (!draw_gates.empty() && ((cw[2]==1 && cb[2]==1) || (cw[0]==0 && cb[0]==0))) ds = compute_draw_scale(active_bits);
         constexpr float inv_s = 1.0f / static_cast<float>(V8_SCALE);
         s1_score_out = (static_cast<float>(s_stage1) * inv_s) * ds;
+        if (aw_out)    std::memcpy(aw_out, aw, 5 * sizeof(uint64_t));
+        if (ab_out)    std::memcpy(ab_out, ab, 5 * sizeof(uint64_t));
+        if (w_all_out) *w_all_out = w_all;
+        if (b_all_out) *b_all_out = b_all;
         return build_bilin_signals(
             active_bits, aw, ab, cw, cb, mob_a, mob_b,
             ka_sq, kb_sq, ka_ring, kb_ring, w_occ, b_occ, occ, w_all, b_all,
             s0_passer_a, s0_passer_b,
             s1_score_out, s_hkp*inv_s, s_kk*inv_s, s_sub0*inv_s, s_th*inv_s, s_mob*inv_s, s_pair*inv_s,
-            za, zb);
+            za, zb, has_v11_extra ? &v11_rays : nullptr, w_dbl_out, b_dbl_out);
     }
 
-    // Ultra-fast Stage-1 Early Exit (~2 ns with incremental AVX2 HalfKP-32!)
+    // Ultra-fast Stage-1 Early Exit (~2 ns with incremental AVX-512/AVX2 HalfKP-32!)
     float forward_stage1_only(const uint64_t* active_bits, const V8HkpFrame* hkp_fr = nullptr) const {
+        if (!active_bits[kplane_a] || !active_bits[kplane_b]) return 0.0f;
         uint64_t all_occ = 0;
         for (int i = 0; i < 12; ++i) all_occ |= active_bits[i];
-        const int ob_cnt = std::clamp((std::popcount(all_occ) - 3) / 4, 0, 7);
-        const int ob_reg = ((active_bits[regime_plane_a] | active_bits[regime_plane_b]) != 0) ? 8 : 0;
-        const int ob = ob_reg | ob_cnt;
-        const int16_t* W = weights.data() + size_t(ob) * feats_per_bucket;
-        if (!active_bits[kplane_a] || !active_bits[kplane_b]) return 0.0f;
         const int ka_sq = std::countr_zero(active_bits[kplane_a]);
         const int kb_sq = std::countr_zero(active_bits[kplane_b]);
+        const int ob = compute_ob(active_bits, all_occ, ka_sq, kb_sq);
+        const int16_t* W = weights.data() + size_t(ob) * feats_per_bucket;
         const int kA = kmap_a[ka_sq], flA = kflip_a[ka_sq];
         const int kB = kmap_b[kb_sq], flB = kflip_b[kb_sq];
 

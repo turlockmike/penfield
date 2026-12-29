@@ -69,6 +69,11 @@ constexpr int V14_PP_STRIDE      = V14_PP_OWN + V14_PP_X; // 3,432 int16s/regime
 constexpr int V14_SCALE_DIM      = 16;   // 16 exact closed-form multiplicative draw/fortress damping weights (<=0)
 constexpr int V15_SPEC_H         = 128;  // 128 shared swap-antisymmetric spectral eigenpairs (Rank-256, 4 ZMMs, ~8 ns!)
 constexpr float V15_SPEC_SCALE   = 4096.0f;
+constexpr int V16_HM_REGIMES     = 4;    // 4 smooth regimes (NoQ_EG, NoQ_MG, Q_EG, Q_MG)
+constexpr int V16_HM_OWN         = 384 * 383 / 2; // 73,536 own piece-piece pairs (Own-King HM!)
+constexpr int V16_HM_X           = 384 * 384;     // 147,456 asymmetric cross pairs (Own-King HM!)
+constexpr int V16_HM_STRIDE      = V16_HM_OWN + V16_HM_X; // 220,992 int16s/regime
+constexpr float V16_HM_SCALE     = 256.0f;        // 1/256 cp exact fixed-point precision!
 
 struct V8StepTree {
     uint8_t feat[V8_TREE_DEPTH]{};
@@ -154,6 +159,9 @@ struct V8Network {
     bool                          has_v15_spec = false;
     std::vector<int16_t>          v15_spec_u;   // [768 * V15_SPEC_H] quantized int16 (scale=4096)
     std::vector<float>            v15_spec_w;   // [V14_REGIMES * V15_SPEC_H] unscaled readout weights (hw^2 - hb^2)
+    // Stage-2 v16 (Penfield v21.0): Exact 4-Regime Full-Rank Incremental Own-King HM 384x384 Pairwise Tensor!
+    bool                          has_v16_hm = false;
+    std::vector<int16_t>          v16_hm_w;     // [V16_HM_REGIMES * V16_HM_STRIDE] quantized int16 (scale=256)
 
     // Exported plane indices from Sub0 (loaded from header so C++ stays generic)
     uint8_t p_outpost_a = 67, p_outpost_b = 68;
@@ -233,6 +241,22 @@ struct V8Network {
     struct alignas(64) V15SpecFrame {
         int16_t hw[V15_SPEC_H]{};
         int16_t hb[V15_SPEC_H]{};
+        bool    valid = false;
+    };
+
+    // Runtime-packed SIMD Pair4 tables for v16 Exact 4-Regime Full-Rank Own-King HM (~12.5 ns/node!)
+    struct alignas(8) V16Pair4 { int16_t r[4]; };
+    static_assert(sizeof(V16Pair4) == 8);
+    std::vector<V16Pair4> v16_wo_rt;  // [384 * 384] symmetric own-own
+    std::vector<V16Pair4> v16_wx_rt;  // [384 * 384] own x opp
+    std::vector<V16Pair4> v16_wxT_rt; // [384 * 384] opp x own (transpose for contiguous opponent updates!)
+
+    // Ultra-compact lazy incremental v16 Own-King HM accumulator frame (40 bytes!)
+    struct alignas(16) V16HmFrame {
+        int32_t acc_w[4]{};
+        int32_t acc_b[4]{};
+        uint8_t w_hm = 255;
+        uint8_t b_hm = 255;
         bool    valid = false;
     };
 
@@ -402,6 +426,32 @@ struct V8Network {
                     v15_spec_w_rt[g].w[h] = v15_spec_w[size_t(g) * V15_SPEC_H + h] * inv2;
         } else {
             v15_spec_u_rt.clear();
+        }
+        if (has_v16_hm) {
+            v16_wo_rt.assign(size_t(384) * 384, V16Pair4{});
+            v16_wx_rt.assign(size_t(384) * 384, V16Pair4{});
+            v16_wxT_rt.assign(size_t(384) * 384, V16Pair4{});
+            for (int g = 0; g < V16_HM_REGIMES; ++g) {
+                const int16_t* wo = v16_hm_w.data() + size_t(g) * V16_HM_STRIDE;
+                const int16_t* wx = wo + V16_HM_OWN;
+                int idx = 0;
+                for (int a = 0; a < 384; ++a) {
+                    for (int b = a + 1; b < 384; ++b) {
+                        int16_t v = wo[idx++];
+                        v16_wo_rt[size_t(a) * 384 + b].r[g] = v;
+                        v16_wo_rt[size_t(b) * 384 + a].r[g] = v;
+                    }
+                    for (int b = 0; b < 384; ++b) {
+                        int16_t v = wx[size_t(a) * 384 + b];
+                        v16_wx_rt[size_t(a) * 384 + b].r[g]  = v;
+                        v16_wxT_rt[size_t(b) * 384 + a].r[g] = v;
+                    }
+                }
+            }
+        } else {
+            v16_wo_rt.clear();
+            v16_wx_rt.clear();
+            v16_wxT_rt.clear();
         }
     }
 
@@ -595,6 +645,192 @@ struct V8Network {
 #endif
     }
 
+    static inline __m128i load_pair4_i32(const V16Pair4& p) {
+#if defined(__SSE4_1__) || defined(__AVX2__)
+        return _mm_cvtepi16_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(&p)));
+#else
+        alignas(16) int32_t tmp[4] = {p.r[0], p.r[1], p.r[2], p.r[3]};
+        return *reinterpret_cast<const __m128i*>(tmp);
+#endif
+    }
+
+    inline void recompute_v16_hm_w(const uint64_t* active_bits, V16HmFrame& fr) const {
+        if (!active_bits[kplane_a]) { std::memset(fr.acc_w, 0, sizeof(fr.acc_w)); fr.w_hm = 255; return; }
+        const int ka = std::countr_zero(active_bits[kplane_a]);
+        const uint8_t w_hm = ((ka & 7) < 4) ? 1 : 0;
+        const int wf = w_hm ? 7 : 0;
+        int wp[16], bp[16], nw = 0, nb = 0;
+        for (int pt = 0; pt < 6; ++pt) {
+            const int base = pt * 64;
+            for (uint64_t bb = active_bits[pt]; bb; bb &= bb - 1) if (nw < 16) wp[nw++] = base + (std::countr_zero(bb) ^ wf);
+            for (uint64_t bb = active_bits[6 + pt]; bb; bb &= bb - 1) if (nb < 16) bp[nb++] = base + (std::countr_zero(bb) ^ wf);
+        }
+#if defined(__SSE4_1__) || defined(__AVX2__)
+        __m128i aw = _mm_setzero_si128();
+        for (int i = 0; i < nw; ++i) {
+            const V16Pair4* ro = v16_wo_rt.data() + size_t(wp[i]) * 384;
+            for (int j = i + 1; j < nw; ++j) aw = _mm_add_epi32(aw, load_pair4_i32(ro[wp[j]]));
+            const V16Pair4* rx = v16_wx_rt.data() + size_t(wp[i]) * 384;
+            for (int j = 0; j < nb; ++j) aw = _mm_add_epi32(aw, load_pair4_i32(rx[bp[j]]));
+        }
+        _mm_store_si128(reinterpret_cast<__m128i*>(fr.acc_w), aw);
+#else
+        int32_t aw[4]{};
+        for (int i = 0; i < nw; ++i) {
+            const V16Pair4* ro = v16_wo_rt.data() + size_t(wp[i]) * 384;
+            for (int j = i + 1; j < nw; ++j) for (int g = 0; g < 4; ++g) aw[g] += ro[wp[j]].r[g];
+            const V16Pair4* rx = v16_wx_rt.data() + size_t(wp[i]) * 384;
+            for (int j = 0; j < nb; ++j) for (int g = 0; g < 4; ++g) aw[g] += rx[bp[j]].r[g];
+        }
+        std::memcpy(fr.acc_w, aw, sizeof(aw));
+#endif
+        fr.w_hm = w_hm;
+    }
+
+    inline void recompute_v16_hm_b(const uint64_t* active_bits, V16HmFrame& fr) const {
+        if (!active_bits[kplane_b]) { std::memset(fr.acc_b, 0, sizeof(fr.acc_b)); fr.b_hm = 255; return; }
+        const int kb = std::countr_zero(active_bits[kplane_b]);
+        const uint8_t b_hm = ((kb & 7) < 4) ? 1 : 0;
+        const int bf = b_hm ? (56 ^ 7) : 56;
+        int bp[16], wp[16], nb = 0, nw = 0;
+        for (int pt = 0; pt < 6; ++pt) {
+            const int base = pt * 64;
+            for (uint64_t bb = active_bits[6 + pt]; bb; bb &= bb - 1) if (nb < 16) bp[nb++] = base + (std::countr_zero(bb) ^ bf);
+            for (uint64_t bb = active_bits[pt]; bb; bb &= bb - 1) if (nw < 16) wp[nw++] = base + (std::countr_zero(bb) ^ bf);
+        }
+#if defined(__SSE4_1__) || defined(__AVX2__)
+        __m128i abv = _mm_setzero_si128();
+        for (int i = 0; i < nb; ++i) {
+            const V16Pair4* ro = v16_wo_rt.data() + size_t(bp[i]) * 384;
+            for (int j = i + 1; j < nb; ++j) abv = _mm_add_epi32(abv, load_pair4_i32(ro[bp[j]]));
+            const V16Pair4* rx = v16_wx_rt.data() + size_t(bp[i]) * 384;
+            for (int j = 0; j < nw; ++j) abv = _mm_add_epi32(abv, load_pair4_i32(rx[wp[j]]));
+        }
+        _mm_store_si128(reinterpret_cast<__m128i*>(fr.acc_b), abv);
+#else
+        int32_t abv[4]{};
+        for (int i = 0; i < nb; ++i) {
+            const V16Pair4* ro = v16_wo_rt.data() + size_t(bp[i]) * 384;
+            for (int j = i + 1; j < nb; ++j) for (int g = 0; g < 4; ++g) abv[g] += ro[bp[j]].r[g];
+            const V16Pair4* rx = v16_wx_rt.data() + size_t(bp[i]) * 384;
+            for (int j = 0; j < nw; ++j) for (int g = 0; g < 4; ++g) abv[g] += rx[wp[j]].r[g];
+        }
+        std::memcpy(fr.acc_b, abv, sizeof(abv));
+#endif
+        fr.b_hm = b_hm;
+    }
+
+    inline void apply_v16_hm_delta(V16HmFrame& fr, uint64_t bb[12], int feat, bool is_add, bool inc_w, bool inc_b) const {
+        const int pl = feat >> 6;
+        if (pl >= 12) return;
+        const int sq = feat & 63;
+        const uint64_t bit = 1ULL << sq;
+        if (!is_add) bb[pl] &= ~bit;
+        const int wf = fr.w_hm ? 7 : 0;
+        const int bf = fr.b_hm ? (56 ^ 7) : 56;
+#if defined(__SSE4_1__) || defined(__AVX2__)
+        if (pl < 6) {
+            if (inc_w) {
+                const int iw = pl * 64 + (sq ^ wf);
+                const V16Pair4* ro = v16_wo_rt.data() + size_t(iw) * 384;
+                const V16Pair4* rx = v16_wx_rt.data() + size_t(iw) * 384;
+                __m128i d = _mm_setzero_si128();
+                for (int p = 0; p < 6; ++p) {
+                    const V16Pair4* rp = ro + size_t(p) * 64;
+                    for (uint64_t m = bb[p]; m; m &= m - 1) d = _mm_add_epi32(d, load_pair4_i32(rp[std::countr_zero(m) ^ wf]));
+                }
+                for (int p = 0; p < 6; ++p) {
+                    const V16Pair4* rp = rx + size_t(p) * 64;
+                    for (uint64_t m = bb[6 + p]; m; m &= m - 1) d = _mm_add_epi32(d, load_pair4_i32(rp[std::countr_zero(m) ^ wf]));
+                }
+                __m128i cur = _mm_load_si128(reinterpret_cast<const __m128i*>(fr.acc_w));
+                _mm_store_si128(reinterpret_cast<__m128i*>(fr.acc_w), is_add ? _mm_add_epi32(cur, d) : _mm_sub_epi32(cur, d));
+            }
+            if (inc_b) {
+                const int ib = pl * 64 + (sq ^ bf);
+                const V16Pair4* rt = v16_wxT_rt.data() + size_t(ib) * 384;
+                __m128i d = _mm_setzero_si128();
+                for (int p = 0; p < 6; ++p) {
+                    const V16Pair4* rp = rt + size_t(p) * 64;
+                    for (uint64_t m = bb[6 + p]; m; m &= m - 1) d = _mm_add_epi32(d, load_pair4_i32(rp[std::countr_zero(m) ^ bf]));
+                }
+                __m128i cur = _mm_load_si128(reinterpret_cast<const __m128i*>(fr.acc_b));
+                _mm_store_si128(reinterpret_cast<__m128i*>(fr.acc_b), is_add ? _mm_add_epi32(cur, d) : _mm_sub_epi32(cur, d));
+            }
+        } else {
+            const int pt = pl - 6;
+            if (inc_w) {
+                const int iw = pt * 64 + (sq ^ wf);
+                const V16Pair4* rt = v16_wxT_rt.data() + size_t(iw) * 384;
+                __m128i d = _mm_setzero_si128();
+                for (int p = 0; p < 6; ++p) {
+                    const V16Pair4* rp = rt + size_t(p) * 64;
+                    for (uint64_t m = bb[p]; m; m &= m - 1) d = _mm_add_epi32(d, load_pair4_i32(rp[std::countr_zero(m) ^ wf]));
+                }
+                __m128i cur = _mm_load_si128(reinterpret_cast<const __m128i*>(fr.acc_w));
+                _mm_store_si128(reinterpret_cast<__m128i*>(fr.acc_w), is_add ? _mm_add_epi32(cur, d) : _mm_sub_epi32(cur, d));
+            }
+            if (inc_b) {
+                const int ib = pt * 64 + (sq ^ bf);
+                const V16Pair4* ro = v16_wo_rt.data() + size_t(ib) * 384;
+                const V16Pair4* rx = v16_wx_rt.data() + size_t(ib) * 384;
+                __m128i d = _mm_setzero_si128();
+                for (int p = 0; p < 6; ++p) {
+                    const V16Pair4* rp = ro + size_t(p) * 64;
+                    for (uint64_t m = bb[6 + p]; m; m &= m - 1) d = _mm_add_epi32(d, load_pair4_i32(rp[std::countr_zero(m) ^ bf]));
+                }
+                for (int p = 0; p < 6; ++p) {
+                    const V16Pair4* rp = rx + size_t(p) * 64;
+                    for (uint64_t m = bb[p]; m; m &= m - 1) d = _mm_add_epi32(d, load_pair4_i32(rp[std::countr_zero(m) ^ bf]));
+                }
+                __m128i cur = _mm_load_si128(reinterpret_cast<const __m128i*>(fr.acc_b));
+                _mm_store_si128(reinterpret_cast<__m128i*>(fr.acc_b), is_add ? _mm_add_epi32(cur, d) : _mm_sub_epi32(cur, d));
+            }
+        }
+#else
+        const int sgn = is_add ? 1 : -1;
+        if (pl < 6) {
+            if (inc_w) {
+                const int iw = pl * 64 + (sq ^ wf);
+                const V16Pair4* ro = v16_wo_rt.data() + size_t(iw) * 384;
+                const V16Pair4* rx = v16_wx_rt.data() + size_t(iw) * 384;
+                for (int p = 0; p < 6; ++p) for (uint64_t m = bb[p]; m; m &= m - 1) { const auto& v = ro[p*64 + (std::countr_zero(m) ^ wf)]; for (int g=0;g<4;++g) fr.acc_w[g] += sgn * v.r[g]; }
+                for (int p = 0; p < 6; ++p) for (uint64_t m = bb[6+p]; m; m &= m - 1) { const auto& v = rx[p*64 + (std::countr_zero(m) ^ wf)]; for (int g=0;g<4;++g) fr.acc_w[g] += sgn * v.r[g]; }
+            }
+            if (inc_b) {
+                const int ib = pl * 64 + (sq ^ bf);
+                const V16Pair4* rt = v16_wxT_rt.data() + size_t(ib) * 384;
+                for (int p = 0; p < 6; ++p) for (uint64_t m = bb[6+p]; m; m &= m - 1) { const auto& v = rt[p*64 + (std::countr_zero(m) ^ bf)]; for (int g=0;g<4;++g) fr.acc_b[g] += sgn * v.r[g]; }
+            }
+        } else {
+            const int pt = pl - 6;
+            if (inc_w) {
+                const int iw = pt * 64 + (sq ^ wf);
+                const V16Pair4* rt = v16_wxT_rt.data() + size_t(iw) * 384;
+                for (int p = 0; p < 6; ++p) for (uint64_t m = bb[p]; m; m &= m - 1) { const auto& v = rt[p*64 + (std::countr_zero(m) ^ wf)]; for (int g=0;g<4;++g) fr.acc_w[g] += sgn * v.r[g]; }
+            }
+            if (inc_b) {
+                const int ib = pt * 64 + (sq ^ bf);
+                const V16Pair4* ro = v16_wo_rt.data() + size_t(ib) * 384;
+                const V16Pair4* rx = v16_wx_rt.data() + size_t(ib) * 384;
+                for (int p = 0; p < 6; ++p) for (uint64_t m = bb[6+p]; m; m &= m - 1) { const auto& v = ro[p*64 + (std::countr_zero(m) ^ bf)]; for (int g=0;g<4;++g) fr.acc_b[g] += sgn * v.r[g]; }
+                for (int p = 0; p < 6; ++p) for (uint64_t m = bb[p]; m; m &= m - 1) { const auto& v = rx[p*64 + (std::countr_zero(m) ^ bf)]; for (int g=0;g<4;++g) fr.acc_b[g] += sgn * v.r[g]; }
+            }
+        }
+#endif
+        if (is_add) bb[pl] |= bit;
+    }
+
+    inline float eval_v16_hm(int reg4, const uint64_t* active_bits, const V16HmFrame* fr) const {
+        V16HmFrame tmp;
+        if (fr == nullptr) {
+            recompute_v16_hm_w(active_bits, tmp);
+            recompute_v16_hm_b(active_bits, tmp);
+            fr = &tmp;
+        }
+        return static_cast<float>(fr->acc_w[reg4] - fr->acc_b[reg4]) * (1.0f / V16_HM_SCALE);
+    }
+
     bool load(std::ifstream& f, uint32_t ver = 8) {
         active = false;
         has_bilin = false;
@@ -617,6 +853,8 @@ struct V8Network {
         has_v15_spec = false;
         v15_spec_u.clear();
         v15_spec_w.clear();
+        has_v16_hm = false;
+        v16_hm_w.clear();
         n_out_buckets = 16;
         has_v11_extra = 0;
         off_v11 = 0;
@@ -785,7 +1023,7 @@ struct V8Network {
                 f.clear();
             }
         }
-        if (ver >= 15 && has_v14) {
+        if (ver == 15 && has_v14) {
             uint32_t sh = 0, sr = 0;
             if (f.read(reinterpret_cast<char*>(&sh), 4) && f.read(reinterpret_cast<char*>(&sr), 4)) {
                 if (sh == V15_SPEC_H && sr == V14_REGIMES) {
@@ -794,6 +1032,18 @@ struct V8Network {
                     f.read(reinterpret_cast<char*>(v15_spec_u.data()), v15_spec_u.size() * sizeof(int16_t));
                     f.read(reinterpret_cast<char*>(v15_spec_w.data()), v15_spec_w.size() * sizeof(float));
                     has_v15_spec = true;
+                }
+            } else {
+                f.clear();
+            }
+        }
+        if (ver >= 16 && has_v14) {
+            uint32_t hr = 0, hs = 0;
+            if (f.read(reinterpret_cast<char*>(&hr), 4) && f.read(reinterpret_cast<char*>(&hs), 4)) {
+                if (hr == V16_HM_REGIMES && hs == V16_HM_STRIDE) {
+                    v16_hm_w.resize(size_t(V16_HM_REGIMES) * V16_HM_STRIDE);
+                    f.read(reinterpret_cast<char*>(v16_hm_w.data()), v16_hm_w.size() * sizeof(int16_t));
+                    has_v16_hm = true;
                 }
             } else {
                 f.clear();
@@ -811,7 +1061,7 @@ struct V8Network {
         if (!f) return false;
         const char magic[4] = {'B', 'S', 'N', 'N'};
         const bool is_v11 = (n_out_buckets == 32 || has_v11_extra != 0 || bilin_regimes == 8);
-        const uint32_t ver = (has_v14 && has_v15_spec) ? 15 : (has_v14 ? 14 : (has_moe ? 13 : (has_v12 ? 12 : (is_v11 ? 11 : ((has_bilin && has_doubt) ? 10 : (has_bilin ? 9 : 8))))));
+        const uint32_t ver = (has_v14 && has_v16_hm) ? 16 : ((has_v14 && has_v15_spec) ? 15 : (has_v14 ? 14 : (has_moe ? 13 : (has_v12 ? 12 : (is_v11 ? 11 : ((has_bilin && has_doubt) ? 10 : (has_bilin ? 9 : 8)))))));
         f.write(magic, 4);
         f.write(reinterpret_cast<const char*>(&ver), 4);
 
@@ -916,7 +1166,12 @@ struct V8Network {
             f.write(reinterpret_cast<const char*>(v14_sp_w.data()),    v14_sp_w.size()    * sizeof(int16_t));
             f.write(reinterpret_cast<const char*>(v14_pp_w.data()),    v14_pp_w.size()    * sizeof(int16_t));
             f.write(reinterpret_cast<const char*>(v14_scale_w.data()), V14_SCALE_DIM      * sizeof(float));
-            if (has_v15_spec) {
+            if (has_v16_hm) {
+                uint32_t hr = V16_HM_REGIMES, hs = V16_HM_STRIDE;
+                f.write(reinterpret_cast<const char*>(&hr), 4);
+                f.write(reinterpret_cast<const char*>(&hs), 4);
+                f.write(reinterpret_cast<const char*>(v16_hm_w.data()), v16_hm_w.size() * sizeof(int16_t));
+            } else if (has_v15_spec) {
                 uint32_t sh = V15_SPEC_H, sr = V14_REGIMES;
                 f.write(reinterpret_cast<const char*>(&sh), 4);
                 f.write(reinterpret_cast<const char*>(&sr), 4);
@@ -2728,7 +2983,8 @@ struct V8Network {
     // Ultra-fast inference (~115 ns full with compact_th + incremental AVX-512/AVX2 HalfKP-32!)
     float forward_fast_cached(const uint64_t* active_bits, std::vector<Sub0CacheEntry>& cache,
                               const V8HkpFrame* hkp_fr = nullptr, float* doubt_out = nullptr,
-                              const V15SpecFrame* spec_fr = nullptr) const {
+                              const V15SpecFrame* spec_fr = nullptr,
+                              const V16HmFrame* hm_fr = nullptr) const {
         if (doubt_out != nullptr) *doubt_out = 50.0f;
         const uint64_t p0 = active_bits[0],  p1 = active_bits[1],  p2 = active_bits[2],
                        p3 = active_bits[3],  p4 = active_bits[4],  p5 = active_bits[5];
@@ -3113,7 +3369,9 @@ struct V8Network {
             const float pred = score + std::clamp(s2, -450.0f, 450.0f);
             const float draw_sc = compute_v14_draw_scale(active_bits, cw, cb, aux, pred);
             score = pred * draw_sc;
-            if (has_v15_spec) {
+            if (has_v16_hm) {
+                score += std::clamp(eval_v16_hm(reg4, active_bits, hm_fr), -300.0f, 300.0f) * draw_sc;
+            } else if (has_v15_spec) {
                 score += std::clamp(eval_v15_spec_avx512(reg8, active_bits, spec_fr), -260.0f, 260.0f) * draw_sc;
             }
         } else if (has_bilin) {

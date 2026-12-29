@@ -150,7 +150,7 @@ int main(int argc, char** argv) {
         if (cmd.empty()) continue;
 
         if (cmd == "uci") {
-            std::cout << "id name Penfield 20.0 (Zero Backprop NN)\n";
+            std::cout << "id name Penfield 21.0 (Zero Backprop NN)\n";
             std::cout << "id author Hand-Wired Weights (Zero Backprop)\n";
             std::cout << "option name Hash type spin default 64 min 1 max 1024\n";
             std::cout << "option name Threads type spin default 1 min 1 max 16\n";

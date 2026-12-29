@@ -521,7 +521,7 @@ struct NetworkWeights {
             has_fast_head = true;
             return v7.load(f);
         }
-        if (version >= 8 && version <= 15) {
+        if (version >= 8 && version <= 16) {
             num_inputs = 773;
             h1_i32 = h1_i8 = h1 = h2 = h1_i8_padded = 0;
             has_fast_head = true;
@@ -799,6 +799,7 @@ public:
     std::vector<V8Network::Sub0CacheEntry> v8_cache;
     mutable std::vector<V8Network::V8HkpFrame> v8_hkp;
     mutable std::vector<V8Network::V15SpecFrame> v15_spec;
+    mutable std::vector<V8Network::V16HmFrame> v16_hm;
     uint64_t active_bits[MAX_INPUT_WORDS]{};
     int num_words = 0;
     int sp = 0;
@@ -815,6 +816,8 @@ public:
                 v8_hkp.assign(capacity, V8Network::V8HkpFrame{});
                 if (net->v8.has_v15_spec) v15_spec.assign(capacity, V8Network::V15SpecFrame{});
                 else v15_spec.clear();
+                if (net->v8.has_v16_hm) v16_hm.assign(capacity, V8Network::V16HmFrame{});
+                else v16_hm.clear();
             }
             num_words = static_cast<int>((net->num_inputs + 63) / 64);
             reset_empty();
@@ -838,6 +841,7 @@ public:
         if (net->is_fast_bit_net()) {
             if (!v8_hkp.empty()) v8_hkp[0].valid = false;
             if (!v15_spec.empty()) v15_spec[0].valid = false;
+            if (!v16_hm.empty()) v16_hm[0].valid = false;
             return;
         }
         std::memcpy(acc32_stack.data(), net->l1_i32_biases.data(), net->h1_i32 * sizeof(int32_t));
@@ -857,6 +861,7 @@ public:
             } else if (net->v8.active) {
                 v8_hkp.resize(capacity);
                 if (!v15_spec.empty()) v15_spec.resize(capacity);
+                if (!v16_hm.empty()) v16_hm.resize(capacity);
             }
             frames.resize(capacity);
         }
@@ -866,6 +871,7 @@ public:
             frames[sp].n_sub = 0;
             if (!v8_hkp.empty()) v8_hkp[sp].valid = false;
             if (!v15_spec.empty()) v15_spec[sp].valid = false;
+            if (!v16_hm.empty()) v16_hm[sp].valid = false;
             return;
         }
         const int32_t* prev_fast = frames[sp].fast_acc;
@@ -896,6 +902,7 @@ public:
             else {
                 if (!v8_hkp.empty()) v8_hkp[0].valid = false;
                 if (!v15_spec.empty()) v15_spec[0].valid = false;
+                if (!v16_hm.empty()) v16_hm[0].valid = false;
             }
             return;
         }
@@ -921,6 +928,7 @@ public:
             else {
                 if (!v8_hkp.empty()) v8_hkp[0].valid = false;
                 if (!v15_spec.empty()) v15_spec[0].valid = false;
+                if (!v16_hm.empty()) v16_hm[0].valid = false;
             }
             return;
         }
@@ -1003,6 +1011,44 @@ public:
             for (uint8_t i = 0; i < fr.n_sub; ++i) v.apply_spec_feat_delta(dst, fr.removed[i], false);
             for (uint8_t i = 0; i < fr.n_add; ++i) v.apply_spec_feat_delta(dst, fr.added[i],   true);
         }
+        dst.valid = true;
+        return &dst;
+    }
+
+    inline const V8Network::V16HmFrame* materialize_v16_hm() const {
+        if (v16_hm.empty()) return nullptr;
+        if (v16_hm[sp].valid) return &v16_hm[sp];
+        const auto& v = net->v8;
+        int base = sp;
+        while (base > 0 && !v16_hm[base].valid) --base;
+        if (!v16_hm[base].valid || (sp - base) > 3 || !active_bits[v.kplane_a] || !active_bits[v.kplane_b]) {
+            v.recompute_v16_hm_w(active_bits, v16_hm[sp]);
+            v.recompute_v16_hm_b(active_bits, v16_hm[sp]);
+            v16_hm[sp].valid = true;
+            return &v16_hm[sp];
+        }
+        const uint8_t cur_whm = ((std::countr_zero(active_bits[v.kplane_a]) & 7) < 4) ? 1 : 0;
+        const uint8_t cur_bhm = ((std::countr_zero(active_bits[v.kplane_b]) & 7) < 4) ? 1 : 0;
+        V8Network::V16HmFrame& dst = v16_hm[sp];
+        dst = v16_hm[base];
+        const bool inc_w = (cur_whm == dst.w_hm);
+        const bool inc_b = (cur_bhm == dst.b_hm);
+        if (inc_w || inc_b) {
+            uint64_t bb[12];
+            std::memcpy(bb, active_bits, 12 * sizeof(uint64_t));
+            for (int p = sp; p > base; --p) {
+                const LazyFrame& fr = frames[p];
+                for (uint8_t i = 0; i < fr.n_add; ++i) { int f = fr.added[i];   if ((f >> 6) < 12) bb[f >> 6] &= ~(1ULL << (f & 63)); }
+                for (uint8_t i = 0; i < fr.n_sub; ++i) { int f = fr.removed[i]; if ((f >> 6) < 12) bb[f >> 6] |=  (1ULL << (f & 63)); }
+            }
+            for (int p = base + 1; p <= sp; ++p) {
+                const LazyFrame& fr = frames[p];
+                for (uint8_t i = 0; i < fr.n_sub; ++i) v.apply_v16_hm_delta(dst, bb, fr.removed[i], false, inc_w, inc_b);
+                for (uint8_t i = 0; i < fr.n_add; ++i) v.apply_v16_hm_delta(dst, bb, fr.added[i],   true,  inc_w, inc_b);
+            }
+        }
+        if (!inc_w) v.recompute_v16_hm_w(active_bits, dst);
+        if (!inc_b) v.recompute_v16_hm_b(active_bits, dst);
         dst.valid = true;
         return &dst;
     }
@@ -1134,7 +1180,8 @@ public:
         if (net->v8.active) {
             float d = 50.0f;
             float sc = net->v8.forward_fast_cached(active_bits, v8_cache, materialize_v8_hkp(), &d,
-                                                   net->v8.has_v15_spec ? materialize_v15_spec() : nullptr);
+                                                   net->v8.has_v15_spec ? materialize_v15_spec() : nullptr,
+                                                   net->v8.has_v16_hm ? materialize_v16_hm() : nullptr);
             doubt_out = static_cast<int>(std::lround(d));
             return sc;
         }
@@ -1144,7 +1191,8 @@ public:
 
     float forward() {
         if (net->v8.active) return net->v8.forward_fast_cached(active_bits, v8_cache, materialize_v8_hkp(), nullptr,
-                                                               net->v8.has_v15_spec ? materialize_v15_spec() : nullptr);
+                                                               net->v8.has_v15_spec ? materialize_v15_spec() : nullptr,
+                                                               net->v8.has_v16_hm ? materialize_v16_hm() : nullptr);
         if (net->v7.active) return net->v7.forward_fast_cached(active_bits, v7_cache);
         materialize();
 
@@ -1450,6 +1498,15 @@ public:
                     net->v8.recompute_v15_spec(active_bits, sref);
                     for (int h = 0; h < V15_SPEC_H; ++h) {
                         if (sfr->hw[h] != sref.hw[h] || sfr->hb[h] != sref.hb[h]) return false;
+                    }
+                }
+                if (net->v8.has_v16_hm) {
+                    const auto* hfr = materialize_v16_hm();
+                    V8Network::V16HmFrame href{};
+                    net->v8.recompute_v16_hm_w(active_bits, href);
+                    net->v8.recompute_v16_hm_b(active_bits, href);
+                    for (int g = 0; g < V16_HM_REGIMES; ++g) {
+                        if (hfr->acc_w[g] != href.acc_w[g] || hfr->acc_b[g] != href.acc_b[g]) return false;
                     }
                 }
             }

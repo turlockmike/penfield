@@ -521,7 +521,7 @@ struct NetworkWeights {
             has_fast_head = true;
             return v7.load(f);
         }
-        if (version >= 8 && version <= 13) {
+        if (version >= 8 && version <= 14) {
             num_inputs = 773;
             h1_i32 = h1_i8 = h1 = h2 = h1_i8_padded = 0;
             has_fast_head = true;

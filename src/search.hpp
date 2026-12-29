@@ -343,42 +343,42 @@ struct WorkerData {
 };
 
 struct SearchParams {
-    int lmr_base        = 70;   // /100 -> 0.70 (SPSA v18.4 tuned on 3,840 games)
-    int lmr_div         = 205;  // /100 -> 2.05
-    int lmr_cut         = 912;  // non-tt_pv cut-node reduction
-    int lmr_hist_div    = 9;    // quiet history LMR divisor
-    int lmr_not_imp     = 841;  // !improving LMR penalty
-    int lmr_tt_cap      = 913;  // tt_capture LMR penalty
-    int lmr_ttpv        = 961;  // tt_pv LMR reduction bonus
-    int rfp_mult        = 51;   // matches Penfield 0.70x eval scale
-    int rfp_imp         = 24;
-    int rfp_doubt       = 0;    // noise near 0 -> clean 0
-    int razor_mult      = 162;
-    int razor_doubt     = 34;
+    int lmr_base        = 69;   // /100 -> 0.69 (SPSA v21.2 tuned on 3,000 games)
+    int lmr_div         = 215;  // /100 -> 2.15
+    int lmr_cut         = 779;  // non-tt_pv cut-node reduction
+    int lmr_hist_div    = 10;   // quiet history LMR divisor
+    int lmr_not_imp     = 884;  // !improving LMR penalty
+    int lmr_tt_cap      = 953;  // tt_capture LMR penalty
+    int lmr_ttpv        = 868;  // tt_pv LMR reduction bonus
+    int rfp_mult        = 52;   // matches Penfield 0.70x eval scale
+    int rfp_imp         = 23;
+    int rfp_doubt       = 2;
+    int razor_mult      = 174;
+    int razor_doubt     = 43;
     int nmp_base        = 3;
     int nmp_div         = 3;
-    int nmp_eval_div    = 148;
-    int fp_mult         = 77;
-    int fp_base         = 86;
-    int fp_doubt        = 1;
-    int lmr_doubt       = 35;   // Zero-Backprop 8r Doubt head -> less LMR on uncertain/tactical nodes!
-    int qs_doubt        = 10;   // Zero-Backprop 8r Doubt head -> wider QS futility on uncertain nodes!
+    int nmp_eval_div    = 157;
+    int fp_mult         = 75;
+    int fp_base         = 90;
+    int fp_doubt        = 0;
+    int lmr_doubt       = 42;   // Zero-Backprop 8r Doubt head -> less LMR on uncertain/tactical nodes!
+    int qs_doubt        = 2;    // Zero-Backprop 8r Doubt head -> wider QS futility on uncertain nodes!
     int lmp_base        = 4;    // base quiet count in LMP (lmp_base + depth*depth)
-    int hist_prune_mult = 2608; // history leaf pruning threshold per lmr_depth
-    int see_q_mult      = 23;
-    int see_bad_cap     = 76;   // Stage-4 bad-capture SEE pruning multiplier per depth
-    int probcut_margin  = 185;
-    int qs_futility     = 144;
-    int qs_delta        = 154;
-    int lazy_qs         = 403;
-    int lazy_nm         = 485;
-    int corr_scale      = 288;  // divisor for corr_adjustment
-    int asp_delta       = 16;
-    int threat_retreat  = 6;    // Stage-3 ordering bonus multiplier for retreating attacked pieces
-    int sing_margin     = 20;   // singular search margin * depth / 10
-    int nm_near_beta    = 11;   // NMP fail-low near-beta 1-ply reduction margin
+    int hist_prune_mult = 2710; // history leaf pruning threshold per lmr_depth
+    int see_q_mult      = 21;
+    int see_bad_cap     = 75;   // Stage-4 bad-capture SEE pruning multiplier per depth
+    int probcut_margin  = 165;
+    int qs_futility     = 143;
+    int qs_delta        = 164;
+    int lazy_qs         = 411;
+    int lazy_nm         = 457;
+    int corr_scale      = 281;  // divisor for corr_adjustment
+    int asp_delta       = 17;
+    int threat_retreat  = 7;    // Stage-3 ordering bonus multiplier for retreating attacked pieces
+    int sing_margin     = 19;   // singular search margin * depth / 10
+    int nm_near_beta    = 22;   // NMP fail-low near-beta 1-ply reduction margin
     int tm_base_div     = 28;   // base time divisor
-    int tm_inc_pct      = 64;   // increment share (%)
+    int tm_inc_pct      = 62;   // increment share (%)
 };
 
 class Searcher {
@@ -719,7 +719,7 @@ public:
             if (b.halfmove > 0) static_eval = (static_eval * (200 - b.halfmove)) / 200;
             best_score = static_eval;
             if (best_score >= beta) {
-                if (!tt_hit && tt_static_eval != NO_EVAL) {
+                if (!tt_hit && tt_static_eval != NO_EVAL && w.thread_id == 0) {
                     tt.store(b.hash, MOVE_NONE, best_score, tt_static_eval, 0, TT_LOWER, ply);
                 }
                 return best_score;
@@ -802,7 +802,7 @@ public:
 
         uint8_t flag = (best_score >= beta) ? TT_LOWER
                      : (best_score > orig_alpha) ? TT_EXACT : TT_UPPER;
-        if (best_move != MOVE_NONE || flag == TT_EXACT || !tt_hit) {
+        if (best_move != MOVE_NONE || flag == TT_EXACT || (!tt_hit && w.thread_id == 0)) {
             tt.store(b.hash, best_move, best_score, tt_static_eval, 0, flag, ply);
         }
         return best_score;
@@ -1250,6 +1250,7 @@ public:
                             int ch = w.cap_hist[moved_pc][to][victim_pt];
                             r -= std::clamp(ch / 6, -1024, 1536);
                             if (cut_node) r += 512;
+                            if (!improving) r += 512;
                         }
                         reduction = std::clamp(r / 1024, 0, new_depth - 1);
                     }
@@ -1294,8 +1295,9 @@ public:
                             }
                             if (!threats_computed) { enemy_threats = compute_enemy_threats(b); threats_computed = true; }
                             update_quiet_histories(w, b.side, m, moved_pc, ply, bonus, enemy_threats, b.pawn_hash);
+                            const int qmalus = -(bonus * 3) / 4;
                             for (int q = 0; q < n_quiets; ++q) {
-                                update_quiet_histories(w, b.side, quiets_tried[q], quiet_pcs[q], ply, -bonus, enemy_threats, b.pawn_hash);
+                                update_quiet_histories(w, b.side, quiets_tried[q], quiet_pcs[q], ply, qmalus, enemy_threats, b.pawn_hash);
                             }
                         } else {
                             update_hist_gravity(w.cap_hist[moved_pc][to][victim_pt], bonus);
@@ -1344,6 +1346,7 @@ public:
                 int them = b.side ^ 1;
                 int pbonus = std::min(1500, 12 * depth * depth + 80 * depth);
                 update_hist_gravity(w.history[them][pf][pt_][0][0], pbonus);
+                if ((ppc % 6) != PAWN) update_hist_gravity(w.ph_entry(b.pawn_hash, ppc, pt_), pbonus / 2);
                 if (ply >= 2 && w.ss[ply - 2].moved_pc >= 0) {
                     update_hist_gravity(w.ch_entry(w.ss[ply - 2].moved_pc, move_to(w.ss[ply - 2].move), ppc, pt_), pbonus);
                 }

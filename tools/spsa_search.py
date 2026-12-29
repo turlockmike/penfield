@@ -22,42 +22,42 @@ FASTCHESS = (
 BOOK      = r"C:\workspace\sf-lab\data\books\UHO_Lichess_4852_v1.epd"
 
 # (name, init_val, min_val, max_val, c_step, r_rate)
-# Initialized from Penfield v15.0 SPSA winners; recalibrated for v17.2 (bsnn v12 + Cholesky Doubt)!
+# Initialized from Penfield v18.4 SPSA winners; ready to recalibrate for v21.x (bsnn v16 + refit 8r Doubt)!
 PARAMS = [
-    ("lmr_base",        71.0,    25.0,  160.0,  12.0,  0.40),
-    ("lmr_div",        188.0,   100.0,  320.0,  20.0,  0.40),
-    ("lmr_cut",        972.0,   256.0, 2400.0, 200.0,  0.40),
-    ("lmr_hist_div",    10.0,     4.0,   28.0,   2.2,  0.40),
-    ("lmr_not_imp",   1001.0,   256.0, 2200.0, 180.0,  0.40),
-    ("lmr_tt_cap",     956.0,   128.0, 1800.0, 180.0,  0.40),
-    ("lmr_ttpv",       960.0,   256.0, 2200.0, 180.0,  0.40),
-    ("rfp_mult",        49.0,    25.0,  120.0,   8.0,  0.40),
-    ("rfp_imp",         19.0,     0.0,   50.0,   5.0,  0.40),
-    ("rfp_doubt",        0.0,   -60.0,  180.0,  22.0,  0.40),
-    ("razor_mult",     180.0,    90.0,  380.0,  28.0,  0.40),
-    ("razor_doubt",      5.0,   -60.0,  220.0,  25.0,  0.40),
-    ("nmp_eval_div",   140.0,    60.0,  300.0,  24.0,  0.40),
-    ("nm_near_beta",     0.0,     0.0,  160.0,  22.0,  0.40),
-    ("fp_mult",         73.0,    25.0,  140.0,  10.0,  0.40),
-    ("fp_base",         92.0,    10.0,  200.0,  18.0,  0.40),
-    ("fp_doubt",         4.0,   -60.0,  180.0,  22.0,  0.40),
-    ("lmr_doubt",       27.0,   -60.0,  150.0,  20.0,  0.40),
-    ("qs_doubt",        11.0,   -60.0,  150.0,  18.0,  0.40),
-    ("lmp_base",         5.0,     1.0,   10.0,   1.2,  0.38),
-    ("hist_prune_mult",2411.0,  500.0, 5000.0, 380.0,  0.40),
-    ("see_q_mult",      21.0,     6.0,   50.0,   4.0,  0.40),
-    ("see_bad_cap",     75.0,    25.0,  160.0,  12.0,  0.40),
-    ("probcut_margin", 167.0,    70.0,  300.0,  22.0,  0.40),
-    ("qs_futility",    129.0,    35.0,  240.0,  18.0,  0.40),
-    ("qs_delta",       149.0,    55.0,  280.0,  22.0,  0.40),
-    ("lazy_qs",        398.0,   200.0,  750.0,  45.0,  0.40),
-    ("lazy_nm",        483.0,   200.0,  750.0,  50.0,  0.40),
-    ("corr_scale",     285.0,    90.0,  460.0,  32.0,  0.40),
-    ("asp_delta",       17.0,     6.0,   32.0,   2.8,  0.40),
+    ("lmr_base",        70.0,    25.0,  160.0,  10.0,  0.40),
+    ("lmr_div",        205.0,   100.0,  320.0,  18.0,  0.40),
+    ("lmr_cut",        912.0,   256.0, 2400.0, 180.0,  0.40),
+    ("lmr_hist_div",     9.0,     4.0,   28.0,   2.0,  0.40),
+    ("lmr_not_imp",    841.0,   256.0, 2200.0, 160.0,  0.40),
+    ("lmr_tt_cap",     913.0,   128.0, 1800.0, 160.0,  0.40),
+    ("lmr_ttpv",       961.0,   256.0, 2200.0, 160.0,  0.40),
+    ("rfp_mult",        51.0,    25.0,  120.0,   8.0,  0.40),
+    ("rfp_imp",         24.0,     0.0,   50.0,   5.0,  0.40),
+    ("rfp_doubt",        0.0,   -60.0,  180.0,  20.0,  0.40),
+    ("razor_mult",     162.0,    90.0,  380.0,  25.0,  0.40),
+    ("razor_doubt",     34.0,   -60.0,  220.0,  22.0,  0.40),
+    ("nmp_eval_div",   148.0,    60.0,  300.0,  22.0,  0.40),
+    ("nm_near_beta",    11.0,     0.0,  160.0,  20.0,  0.40),
+    ("fp_mult",         77.0,    25.0,  140.0,   9.0,  0.40),
+    ("fp_base",         86.0,    10.0,  200.0,  16.0,  0.40),
+    ("fp_doubt",         1.0,   -60.0,  180.0,  20.0,  0.40),
+    ("lmr_doubt",       35.0,   -60.0,  150.0,  20.0,  0.40),
+    ("qs_doubt",        10.0,   -60.0,  150.0,  18.0,  0.40),
+    ("lmp_base",         4.0,     1.0,   10.0,   1.2,  0.38),
+    ("hist_prune_mult",2608.0,  500.0, 5000.0, 350.0,  0.40),
+    ("see_q_mult",      23.0,     6.0,   50.0,   3.5,  0.40),
+    ("see_bad_cap",     76.0,    25.0,  160.0,  11.0,  0.40),
+    ("probcut_margin", 185.0,    70.0,  300.0,  20.0,  0.40),
+    ("qs_futility",    144.0,    35.0,  240.0,  16.0,  0.40),
+    ("qs_delta",       154.0,    55.0,  280.0,  20.0,  0.40),
+    ("lazy_qs",        403.0,   200.0,  750.0,  40.0,  0.40),
+    ("lazy_nm",        485.0,   200.0,  750.0,  45.0,  0.40),
+    ("corr_scale",     288.0,    90.0,  460.0,  30.0,  0.40),
+    ("asp_delta",       16.0,     6.0,   32.0,   2.5,  0.40),
     ("threat_retreat",   6.0,     0.0,   14.0,   1.4,  0.38),
-    ("sing_margin",     19.0,    10.0,   40.0,   3.2,  0.40),
-    ("tm_base_div",     29.0,    15.0,   40.0,   2.8,  0.38),
-    ("tm_inc_pct",      58.0,    30.0,  100.0,   7.0,  0.38),
+    ("sing_margin",     20.0,    10.0,   40.0,   3.0,  0.40),
+    ("tm_base_div",     28.0,    15.0,   40.0,   2.5,  0.38),
+    ("tm_inc_pct",      64.0,    30.0,  100.0,   7.0,  0.38),
 ]
 
 
@@ -65,12 +65,12 @@ def run_match(exe: str, brain: str, p_plus: dict, p_minus: dict, rounds: int, tc
     exe_dir = os.path.dirname(os.path.abspath(exe))
     cmd = [FASTCHESS, "-srand", str(srand), "-engine", f"cmd={exe}", f"dir={exe_dir}", "name=Plus"]
     if brain:
-        cmd.append(f"args=--brain {brain}")
+        cmd.append(f"args=--weights {brain}")
     for k, v in p_plus.items():
         cmd.append(f"option.{k}={int(round(v))}")
     cmd += ["-engine", f"cmd={exe}", f"dir={exe_dir}", "name=Minus"]
     if brain:
-        cmd.append(f"args=--brain {brain}")
+        cmd.append(f"args=--weights {brain}")
     for k, v in p_minus.items():
         cmd.append(f"option.{k}={int(round(v))}")
     cmd += [

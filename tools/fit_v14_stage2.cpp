@@ -375,7 +375,7 @@ static void solve_cg_hier(int R, int F, int T, std::vector<V14Row>& train, std::
 
 static std::vector<V14Row> load_rows(const std::string& path, const bsnn::V8Network& v8,
                                      size_t max_pos, size_t stride, double wdl_blend, double score_scale,
-                                     bool tact_only = false, double res_scale = 500.0) {
+                                     bool tact_only = false, double res_scale = 500.0, bool keep_v16 = false) {
     std::vector<V14Row> rows;
     rows.reserve(max_pos);
     std::vector<bsnn::V8Network::Sub0CacheEntry> cache(4096);
@@ -425,9 +425,10 @@ static std::vector<V14Row> load_rows(const std::string& path, const bsnn::V8Netw
         const int pc_cnt = cw[0]+cb[0]+cw[1]+cb[1]+cw[2]+cb[2]+cw[3]+cb[3]+cw[4]+cb[4]+2;
         const bool q_on = (cw[4] | cb[4]) != 0;
         row.reg4   = uint8_t((q_on ? 2 : 0) + (pc_cnt > (q_on ? 18 : 14) ? 1 : 0));
+        const float s_hm = (keep_v16 && v8.has_v16_hm) ? std::clamp(v8.eval_v16_hm(row.reg4, P, nullptr), -300.0f, 300.0f) : 0.0f;
         row.y_sf   = y_sf;
-        row.s1     = s1;
-        row.r_tgt  = std::clamp(y_tgt - s1, -450.0f, 450.0f);
+        row.s1     = s1 + s_hm;
+        row.r_tgt  = std::clamp(y_tgt - row.s1, -450.0f, 450.0f);
         double w_denom = (pc_cnt <= 8) ? 750.0 : 520.0;
         row.base_w = float(std::max(0.15, 1.0 / (1.0 + (double(y_sf) / w_denom) * (double(y_sf) / w_denom))));
         row.irls_w = row.base_w;
@@ -451,6 +452,7 @@ int main(int argc, char** argv) {
     double wdl_blend   = 0.05;
     double res_scale   = 500.0;
     double score_scale = 100.0 / 208.0;
+    bool   keep_v16    = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -460,6 +462,7 @@ int main(int argc, char** argv) {
         else if (a == "--stride" && i + 1 < argc) stride = std::stoull(argv[++i]);
         else if (a == "--wdl" && i + 1 < argc) wdl_blend = std::stod(argv[++i]);
         else if (a == "--res_scale" && i + 1 < argc) res_scale = std::stod(argv[++i]);
+        else if (a == "--keep_v16") keep_v16 = true;
     }
 
     bsnn::NetworkWeights nw;
@@ -474,9 +477,9 @@ int main(int argc, char** argv) {
 
     const int T = std::min(16, std::max(1, int(std::thread::hardware_concurrency())));
     std::cout << "=== Penfield v18.1 (bsnn v14) Ultra-Fast Smooth 8-Regime Solver ===\n";
-    auto train    = load_rows(train_path, v14, n_train, stride, wdl_blend, score_scale, false, res_scale);
-    auto val      = load_rows(val_path,   v14, n_val,   2,      0.0,       score_scale, false);
-    auto val_tact = load_rows(val_path,   v14, 15000,   2,      0.0,       score_scale, true);
+    auto train    = load_rows(train_path, v14, n_train, stride, wdl_blend, score_scale, false, res_scale, keep_v16);
+    auto val      = load_rows(val_path,   v14, n_val,   2,      0.0,       score_scale, false, 500.0, keep_v16);
+    auto val_tact = load_rows(val_path,   v14, 15000,   2,      0.0,       score_scale, true,  500.0, keep_v16);
 
     std::vector<double> wb(size_t(R8) * FB64, 0.0);
     std::vector<double> wv(size_t(R8) * FV24, 0.0);

@@ -201,6 +201,7 @@ struct SearchStack {
     int moved_pc = -1;
     int double_ext = 0;
     int cutoff_cnt = 0;
+    int reduction = 0;
 };
 
 inline void update_hist_gravity(int16_t& entry, int bonus) {
@@ -660,6 +661,9 @@ public:
         if (ply >= 2 && w.ss[ply - 2].moved_pc >= 0) {
             sc += w.ch_get(w.ss[ply - 2].moved_pc, move_to(w.ss[ply - 2].move), pc, to);
         }
+        if (ply >= 3 && w.ss[ply - 3].moved_pc >= 0) {
+            sc += w.ch_get(w.ss[ply - 3].moved_pc, move_to(w.ss[ply - 3].move), pc, to) / 2;
+        }
         if (ply >= 4 && w.ss[ply - 4].moved_pc >= 0) {
             sc += w.ch_get(w.ss[ply - 4].moved_pc, move_to(w.ss[ply - 4].move), pc, to) / 2;
         }
@@ -710,15 +714,16 @@ public:
 
         TTDecoded tte;
         Move tt_move = MOVE_NONE;
+        int tt_score = NO_EVAL;
         bool tt_hit = tt.probe(b.hash, tte);
         if (tt_hit) {
             tt_move = tte.best_move;
+            tt_score = TranspositionTable::score_from_tt(tte.score, ply);
             if (!pv_node && b.halfmove < 90) {
-                int tt_sc = TranspositionTable::score_from_tt(tte.score, ply);
                 uint8_t fl = tte.flag();
-                if (fl == TT_EXACT) return tt_sc;
-                if (fl == TT_LOWER && tt_sc >= beta) return tt_sc;
-                if (fl == TT_UPPER && tt_sc <= alpha) return tt_sc;
+                if (fl == TT_EXACT) return tt_score;
+                if (fl == TT_LOWER && tt_score >= beta) return tt_score;
+                if (fl == TT_UPPER && tt_score <= alpha) return tt_score;
             }
         }
 
@@ -740,6 +745,12 @@ public:
             static_eval = std::clamp(raw_eval + w.corr_adjustment(b, ply, sp.corr_scale), -MATE_BOUND + 1, MATE_BOUND - 1);
             if (b.halfmove > 0) static_eval = (static_eval * (200 - b.halfmove)) / 200;
             best_score = static_eval;
+            if (tt_hit && std::abs(tt_score) < MATE_BOUND) {
+                uint8_t fl = tte.flag();
+                if ((fl == TT_EXACT) || (fl == TT_LOWER && tt_score > best_score) || (fl == TT_UPPER && tt_score < best_score)) {
+                    best_score = tt_score;
+                }
+            }
             if (best_score >= beta) {
                 if (!tt_hit && tt_static_eval != NO_EVAL && w.thread_id == 0) {
                     tt.store(b.hash, MOVE_NONE, best_score, tt_static_eval, 0, TT_LOWER, ply);
@@ -786,12 +797,15 @@ public:
 
             const bool is_cap = move_is_capture(m);
             const int c_from = move_from(m), c_to = move_to(m);
-            const int c_pc = is_cap ? (b.side * 6 + b.pt_at(c_from)) : 0;
+            const int q_moved_pc = b.side * 6 + b.pt_at(c_from);
+            const int c_pc = is_cap ? q_moved_pc : 0;
             const int c_vic = is_cap ? ((move_flag(m) == MF_EP) ? PAWN : (b.is_empty(c_to) ? PAWN : b.pt_at(c_to))) : 0;
 
             if (!b.make_move(m)) continue;
             tt.prefetch(b.hash);
             ++legal;
+            w.ss[ply].move = m;
+            w.ss[ply].moved_pc = q_moved_pc;
             int sc = -qsearch(w, b, -beta, -alpha, ply + 1);
             b.unmake_move(m);
 
@@ -843,6 +857,9 @@ public:
         }
         if (ply >= 2 && w.ss[ply - 2].moved_pc >= 0) {
             update_hist_gravity(w.ch_entry(w.ss[ply - 2].moved_pc, move_to(w.ss[ply - 2].move), moved_pc, to), bonus);
+        }
+        if (ply >= 3 && w.ss[ply - 3].moved_pc >= 0) {
+            update_hist_gravity(w.ch_entry(w.ss[ply - 3].moved_pc, move_to(w.ss[ply - 3].move), moved_pc, to), bonus / 2);
         }
         if (ply >= 4 && w.ss[ply - 4].moved_pc >= 0) {
             update_hist_gravity(w.ch_entry(w.ss[ply - 4].moved_pc, move_to(w.ss[ply - 4].move), moved_pc, to), bonus / 2);
@@ -955,6 +972,17 @@ public:
         const bool opp_worsening = !in_chk && ply >= 1
             && w.ss[ply - 1].static_eval != NO_EVAL
             && (static_eval + w.ss[ply - 1].static_eval > 1);
+
+        // Hindsight Reduction & Extension on parent LMR moves (Stockfish 17/18/19!)
+        if (!in_chk && excluded == MOVE_NONE && ply >= 1 && w.ss[ply - 1].static_eval != NO_EVAL) {
+            const int prior_red = w.ss[ply - 1].reduction;
+            const int ev_sum = static_eval + w.ss[ply - 1].static_eval;
+            if (prior_red >= 1 && depth >= 2 && ev_sum > 140) {
+                --depth;
+            } else if (prior_red >= 3 && !opp_worsening && depth < 12 && ply < w.root_depth * 2 && ev_sum < -25) {
+                ++depth;
+            }
+        }
 
         // Razoring (doubt-modulated)
         if (!pv_node && !in_chk && excluded == MOVE_NONE && depth <= 3) {
@@ -1277,17 +1305,19 @@ public:
                         reduction = std::clamp((r + 512) / 1024, 0, new_depth - 1);
                     } else if (!pv_node && !gives_chk && depth >= 3) {
                         int r = lmr_table[std::min(depth, 63)][std::min(legal, 63)] / 2;
-                        if (move_stage == 1) {
-                            int ch = w.cap_hist[moved_pc][to][victim_pt];
-                            r -= std::clamp(ch / 6, -1024, 1536);
-                            if (cut_node) r += 512;
-                            if (!improving) r += 512;
-                        }
+                        int ch = w.cap_hist[moved_pc][to][victim_pt];
+                        r -= std::clamp(ch / 6, -1024, 1536);
+                        if (cut_node) r += 512;
+                        if (!improving) r += 512;
+                        if (tt_pv) r -= 512;
+                        if (move_stage == 4) r += 512;
                         reduction = std::clamp(r / 1024, 0, new_depth - 1);
                     }
                 }
 
+                w.ss[ply].reduction = reduction;
                 sc = -negamax(w, b, new_depth - reduction, -alpha - 1, -alpha, ply + 1, true, true);
+                w.ss[ply].reduction = 0;
                 if (sc > alpha && reduction > 0) {
                     const bool do_deeper    = (!pv_node && sc > best_score + 45 + 2 * new_depth);
                     const bool do_shallower = (!pv_node && sc < best_score + new_depth);
@@ -1437,6 +1467,7 @@ public:
             w.ss[p].moved_pc = -1;
             w.ss[p].static_eval = NO_EVAL;
             w.ss[p].cutoff_cnt = 0;
+            w.ss[p].reduction = 0;
         }
 
         Move best_move = MOVE_NONE;

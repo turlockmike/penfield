@@ -200,6 +200,7 @@ struct SearchStack {
     Move killers[2]{};
     int moved_pc = -1;
     int double_ext = 0;
+    int cutoff_cnt = 0;
 };
 
 inline void update_hist_gravity(int16_t& entry, int bonus) {
@@ -245,6 +246,7 @@ struct WorkerData {
     std::vector<int16_t> major_corr;     // [2][16384]
     int16_t prev_corr[2][12][64]{};
     int16_t cont_corr[2][12][64]{};
+    std::vector<int16_t> cont_corr_2;    // [12*64][12*64] = 589,824 int16 (1.18 MB, 2-move continuation corr!)
 
     // Persistent per-thread NN evaluator (keeps 4096-entry Sub0 pawn cache warm across moves!)
     bsnn::Evaluator eval;
@@ -257,7 +259,8 @@ struct WorkerData {
           pawn_corr(2 * CORR_SIZE, 0),
           nonpawn_corr(4 * CORR_SIZE, 0),
           minor_corr(2 * CORR_SIZE, 0),
-          major_corr(2 * CORR_SIZE, 0) {}
+          major_corr(2 * CORR_SIZE, 0),
+          cont_corr_2(12 * 64 * 12 * 64, 0) {}
 
     void clear_all() {
         std::memset(history, 0, sizeof(history));
@@ -273,6 +276,17 @@ struct WorkerData {
         std::fill(major_corr.begin(), major_corr.end(), 0);
         std::memset(prev_corr, 0, sizeof(prev_corr));
         std::memset(cont_corr, 0, sizeof(cont_corr));
+        std::fill(cont_corr_2.begin(), cont_corr_2.end(), 0);
+    }
+
+    inline int16_t& cc2_entry(int p2_pc, int p2_to, int p1_pc, int p1_to) {
+        size_t idx = (((static_cast<size_t>(p2_pc) * 64 + p2_to) * 12 + p1_pc) * 64 + p1_to);
+        return cont_corr_2[idx];
+    }
+
+    inline int cc2_get(int p2_pc, int p2_to, int p1_pc, int p1_to) const {
+        size_t idx = (((static_cast<size_t>(p2_pc) * 64 + p2_to) * 12 + p1_pc) * 64 + p1_to);
+        return cont_corr_2[idx];
     }
 
     inline int corr_adjustment(const Board& b, int ply, int scale_div = 256) const {
@@ -287,6 +301,10 @@ struct WorkerData {
         }
         if (ply >= 2 && ss[ply - 2].moved_pc >= 0) {
             c += cont_corr[s][ss[ply - 2].moved_pc][move_to(ss[ply - 2].move)] / 2;
+            if (ss[ply - 1].moved_pc >= 0) {
+                c += cc2_get(ss[ply - 2].moved_pc, move_to(ss[ply - 2].move),
+                             ss[ply - 1].moved_pc, move_to(ss[ply - 1].move)) / 2;
+            }
         }
         return c / std::max(64, scale_div);
     }
@@ -310,6 +328,10 @@ struct WorkerData {
         }
         if (ply >= 2 && ss[ply - 2].moved_pc >= 0) {
             upd_corr_entry(cont_corr[s][ss[ply - 2].moved_pc][move_to(ss[ply - 2].move)], scaled, weight);
+            if (ss[ply - 1].moved_pc >= 0) {
+                upd_corr_entry(cc2_entry(ss[ply - 2].moved_pc, move_to(ss[ply - 2].move),
+                                         ss[ply - 1].moved_pc, move_to(ss[ply - 1].move)), scaled, weight);
+            }
         }
     }
 
@@ -858,6 +880,7 @@ public:
         w.ss[ply + 1].killers[0] = MOVE_NONE;
         w.ss[ply + 1].killers[1] = MOVE_NONE;
         w.ss[ply + 1].excluded_move = MOVE_NONE;
+        if (excluded == MOVE_NONE) w.ss[ply + 1].cutoff_cnt = 0;
 
         TTDecoded tte;
         bool tt_hit = false;
@@ -929,6 +952,9 @@ public:
             (ply >= 2 && w.ss[ply - 2].static_eval != NO_EVAL)
                 ? (static_eval > w.ss[ply - 2].static_eval)
                 : (ply >= 4 && w.ss[ply - 4].static_eval != NO_EVAL && static_eval > w.ss[ply - 4].static_eval));
+        const bool opp_worsening = !in_chk && ply >= 1
+            && w.ss[ply - 1].static_eval != NO_EVAL
+            && (static_eval + w.ss[ply - 1].static_eval > 1);
 
         // Razoring (doubt-modulated)
         if (!pv_node && !in_chk && excluded == MOVE_NONE && depth <= 3) {
@@ -942,6 +968,7 @@ public:
         // Adaptive Reverse Futility Pruning (RFP up to depth 8, doubt-modulated + fail-soft blend)
         if (!pv_node && !in_chk && excluded == MOVE_NONE && depth <= 8 && std::abs(beta) < MATE_BOUND) {
             int rfp_margin = std::max(15, sp.rfp_mult * depth - (improving ? sp.rfp_imp * depth : 0)
+                                          - (opp_worsening ? 12 : 0)
                                           + (tt_pv ? 18 : 0) + (d_dev * sp.rfp_doubt) / 100);
             if (eval - rfp_margin >= beta) {
                 return (eval + beta) / 2;
@@ -1181,9 +1208,11 @@ public:
                 && std::abs(tt_score) < MATE_BOUND) {
                 int se_beta = std::max(-MATE_BOUND, tt_score - (sp.sing_margin * depth) / 10);
                 int se_depth = (depth - 1) / 2;
+                int saved_cutoffs = w.ss[ply + 1].cutoff_cnt;
                 w.ss[ply].excluded_move = m;
                 int se_sc = negamax(w, b, se_depth, se_beta - 1, se_beta, ply, true, cut_node);
                 w.ss[ply].excluded_move = MOVE_NONE;
+                w.ss[ply + 1].cutoff_cnt = saved_cutoffs;
                 if (stop_flag.load(std::memory_order_relaxed)) return 0;
 
                 if (se_sc < se_beta) {
@@ -1228,6 +1257,8 @@ public:
                         if (tt_pv) r -= (tt_hit && tte.depth >= depth) ? (sp.lmr_ttpv + 512) : sp.lmr_ttpv;
                         if (cut_node) r += tt_pv ? 1024 : sp.lmr_cut;
                         if (!improving) r += sp.lmr_not_imp;
+                        if (opp_worsening) r -= 384;
+                        if (w.ss[ply + 1].cutoff_cnt > 3) r += 1024;
                         if (tt_capture) r += sp.lmr_tt_cap;
                         if (!tt_pv && !pv_node && static_eval + 120 < alpha) r += 512;
                         if (gives_chk) r -= 1024;
@@ -1282,6 +1313,7 @@ public:
                     alpha = sc;
                     if (root) w.cur_root_move = m;
                     if (alpha >= beta) {
+                        if (excluded == MOVE_NONE) ++w.ss[ply].cutoff_cnt;
                         int hd = depth + (best_score > beta + 80 ? 1 : 0);
                         int bonus = std::min(2400, 16 * hd * hd + 120 * hd);
                         if (bonus < 40) bonus = 40;
@@ -1404,6 +1436,7 @@ public:
             w.ss[p].move = MOVE_NONE;
             w.ss[p].moved_pc = -1;
             w.ss[p].static_eval = NO_EVAL;
+            w.ss[p].cutoff_cnt = 0;
         }
 
         Move best_move = MOVE_NONE;
@@ -1450,9 +1483,11 @@ public:
 
             int score = 0;
             Move iter_best = best_move;
+            int fail_high_cnt = 0;
             while (true) {
                 w.cur_root_move = MOVE_NONE;
-                score = negamax(w, b, depth, alpha, beta, 0, true, false);
+                int adj_depth = std::max(1, depth - fail_high_cnt);
+                score = negamax(w, b, adj_depth, alpha, beta, 0, true, false);
                 if (stop_flag.load(std::memory_order_relaxed)) break;
                 if (w.cur_root_move != MOVE_NONE && b.is_pseudo_legal(w.cur_root_move)) {
                     iter_best = w.cur_root_move;
@@ -1460,10 +1495,12 @@ public:
                 }
                 if (score <= alpha) {
                     failed_low = true;
+                    fail_high_cnt = 0;
                     beta = (alpha + beta) / 2;
                     alpha = std::max(-INF_SCORE, alpha - delta);
                     delta += delta / 2 + 12;
                 } else if (score >= beta) {
+                    if (fail_high_cnt < 3) ++fail_high_cnt;
                     beta = std::min(INF_SCORE, beta + delta);
                     delta += delta / 2 + 12;
                 } else {
